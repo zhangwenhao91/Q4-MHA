@@ -472,6 +472,7 @@ def flash_attention_fwd(
                 {
                     K_shared: kv_versions,
                     V_shared: kv_versions,
+                    P_shared: 2 if split_kv else 1,
                     qk_acc_l0c: 2,
                     pv_acc_l0c: 2,
                     S_ub: kv_versions,
