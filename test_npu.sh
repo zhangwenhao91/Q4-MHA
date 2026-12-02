@@ -14,7 +14,8 @@ examples="$scratch/tilelang/examples/ascend/flash_attention"
 
 run_mha() {
     printf '\n=== %s ===\n' "$1"
-    python -m pytest -q "$examples/test_mha.py"
+    # Use the installed TileLang without the checkout's pytest hooks.
+    python -m pytest -q --noconftest "$examples/test_mha.py"
     python "$examples/example_mha.py"
 }
 
