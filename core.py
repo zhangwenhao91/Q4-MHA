@@ -442,6 +442,8 @@ def flash_attention_fwd(
 
     TOTAL_TASKS = NUM_M_TILES * NUM_KV_BLOCKS
     PARTIAL_ROWS = (NUM_M_TILES + NUM_BLOCKS - 1) * BR
+    if split_kv:
+        PARTIAL_SLOTS = T.ceildiv(T.ceildiv(TOTAL_TASKS, NUM_BLOCKS), NUM_KV_BLOCKS) + 1
 
     @T.macro
     def forward(Q, K, V, O, LSE):
@@ -485,7 +487,7 @@ def flash_attention_fwd(
                 flat_begin = bx * TOTAL_TASKS // NUM_BLOCKS
                 flat_end = (bx + 1) * TOTAL_TASKS // NUM_BLOCKS
                 first_tile = flat_begin // NUM_KV_BLOCKS
-                tile_count = T.ceildiv(flat_end, NUM_KV_BLOCKS) - first_tile
+                tile_count = PARTIAL_SLOTS
             else:
                 first_tile = bx * M_TILES_PER_BLOCK
                 tile_count = M_TILES_PER_BLOCK
@@ -498,55 +500,56 @@ def flash_attention_fwd(
                 else:
                     kv_begin = 0
                     kv_end = NUM_KV_BLOCKS
-                T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
+                if not split_kv or kv_begin < kv_end:
+                    T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
 
-                if transpose_scores:
-                    T.copy(Q_shared, qk_b_l0)
+                    if transpose_scores:
+                        T.copy(Q_shared, qk_b_l0)
 
-                init_m_l(m_ub, l_ub)
-                clear_O_ub(O_ub)
+                    init_m_l(m_ub, l_ub)
+                    clear_O_ub(O_ub)
 
-                for kv in T.Pipelined(
-                    kv_end - kv_begin,
-                    num_stages=PIPELINE_STAGES,
-                    annotations={"enable_offset": True},
-                ):
-                    kv_step(
-                        kv_begin + kv,
-                        K,
-                        V,
-                        Q_shared,
-                        K_shared,
-                        V_shared,
-                        P_shared,
-                        qk_a_l0,
-                        qk_b_l0,
-                        pv_a_l0,
-                        pv_b_l0,
-                        qk_acc_l0c,
-                        pv_acc_l0c,
-                        S_ub,
-                        P_nz_ub,
-                        O_tmp_ub,
-                        O_ub,
-                        m_ub,
-                        l_ub,
-                        alpha_ub,
-                        old_m_ub,
-                        row_sum_ub,
-                    )
+                    for kv in T.Pipelined(
+                        kv_end - kv_begin,
+                        num_stages=PIPELINE_STAGES,
+                        annotations={"enable_offset": True},
+                    ):
+                        kv_step(
+                            kv_begin + kv,
+                            K,
+                            V,
+                            Q_shared,
+                            K_shared,
+                            V_shared,
+                            P_shared,
+                            qk_a_l0,
+                            qk_b_l0,
+                            pv_a_l0,
+                            pv_b_l0,
+                            qk_acc_l0c,
+                            pv_acc_l0c,
+                            S_ub,
+                            P_nz_ub,
+                            O_tmp_ub,
+                            O_ub,
+                            m_ub,
+                            l_ub,
+                            alpha_ub,
+                            old_m_ub,
+                            row_sum_ub,
+                        )
 
-                if split_kv:
-                    slot = mt + bx
-                    store_lse(slot, LSE, m_ub, l_ub, row_sum_ub)
-                    finalize_fp32(slot, O, O_ub, l_ub)
-                elif is_cast_out:
-                    # Byte reinterpretation only: aliases O_ub, consumes no extra
-                    # UB capacity or buffer versions.
-                    O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
-                    finalize_cast(mt, O, O_ub, O_cast_ub, l_ub)
-                else:
-                    finalize_fp32(mt, O, O_ub, l_ub)
+                    if split_kv:
+                        slot = mt + bx
+                        store_lse(slot, LSE, m_ub, l_ub, row_sum_ub)
+                        finalize_fp32(slot, O, O_ub, l_ub)
+                    elif is_cast_out:
+                        # Byte reinterpretation only: aliases O_ub, consumes no extra
+                        # UB capacity or buffer versions.
+                        O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
+                        finalize_cast(mt, O, O_ub, O_cast_ub, l_ub)
+                    else:
+                        finalize_fp32(mt, O, O_ub, l_ub)
 
     if split_kv:
 
