@@ -53,10 +53,12 @@ def _merge_partials(q_len, kv_len, cores):
             last = ((mt + 1) * kv_tiles * cores - 1) // tasks
             start = (mt + first) * tile + bx % 2 * rows
             T.copy(P[start : start + rows, 0:dim], accum)
-            T.copy(LSE[start : start + rows], merged_lse)
-            for offset in T.serial(last - first):
-                step = start + (offset + 1) * tile
+            # Each core owns at least one Q tile's worth of KV blocks, so
+            # a tile can span at most two consecutive cores.
+            if first != last:
+                step = start + tile
                 T.copy(P[step : step + rows, 0:dim], part)
+                T.copy(LSE[start : start + rows], merged_lse)
                 T.copy(LSE[step : step + rows], part_lse)
                 with T.SimdVF():
                     mask = S.pset(32)
@@ -65,9 +67,7 @@ def _merge_partials(q_len, kv_len, cores):
                     common = S.vmax(a, b, mask)
                     wa = S.vexpdif(a, common, mask)
                     wb = S.vexpdif(b, common, mask)
-                    total = S.vadd(wa, wb, mask)
-                    S.vsts(merged_lse[0], S.vadd(common, S.vln(total, mask), mask), mask)
-                    S.vsts(part_lse[0], S.vdiv(wb, total, mask), mask)
+                    S.vsts(part_lse[0], S.vdiv(wb, S.vadd(wa, wb, mask), mask), mask)
                     S.mem_bar("VST_VLD")
                     for r in range(rows):
                         weight = S.vld(part_lse[r], "BRC_B32")
