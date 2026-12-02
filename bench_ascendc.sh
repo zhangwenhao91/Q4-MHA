@@ -18,24 +18,17 @@ import sys
 from pathlib import Path
 
 import pytest
-import tilelang.ascend.language as T
 
 sys.path[:0] = [sys.argv[1], str(Path("mha").resolve())]
 
-from core import FwdTiling, flash_attention_fwd
+from example_mha import compile_mha
 import test_mha
 
 
-def optimized_mha(D_val, q_len, kv_len, out_dtype, num_blocks):
-    return flash_attention_fwd(
-        q_len=T.dynamic("q_len") if q_len is None else q_len,
-        kv_len=T.dynamic("kv_len") if kv_len is None else kv_len,
-        head_dim=D_val,
-        out_dtype=out_dtype,
-        num_blocks=num_blocks,
-        tiling=FwdTiling(num_stages=2),
-        transpose_scores=True,
-    )
+def build_optimized_kernel(cfg, q_len, kv_len):
+    if cfg.get("dynamic"):
+        return compile_mha()
+    return compile_mha(q_len, kv_len, num_blocks=cfg.get("num_blocks"))
 
 
 class RequireMeasurements:
@@ -45,7 +38,7 @@ class RequireMeasurements:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
-test_mha.mha = optimized_mha
+test_mha.build_mha_kernel = build_optimized_kernel
 raise SystemExit(pytest.main(
     ["--noconftest", "-v", "-s", "-rs", "mha/test_mha_baseline.py", *sys.argv[2:]],
     plugins=[RequireMeasurements()],

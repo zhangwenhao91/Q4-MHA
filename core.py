@@ -43,6 +43,7 @@ def flash_attention_fwd(
     manual_schedule=False,
     return_lse=False,
     transpose_scores=False,
+    split_kv=False,
 ):
     tiling = tiling or FwdTiling()
 
@@ -76,10 +77,11 @@ def flash_attention_fwd(
         NUM_BLOCKS = NUM_M_TILES
         M_TILES_PER_BLOCK = 1
     else:
-        assert isinstance(q_len, int), "Explicit num_blocks requires a static q_len."
+        assert isinstance(q_len, int) or transpose_scores
         NUM_BLOCKS = num_blocks
         assert NUM_BLOCKS > 0
-        assert NUM_M_TILES % NUM_BLOCKS == 0, "M tiles must divide evenly across cores."
+        if not split_kv and isinstance(q_len, int):
+            assert NUM_M_TILES % NUM_BLOCKS == 0, "M tiles must divide evenly across cores."
         M_TILES_PER_BLOCK = NUM_M_TILES // NUM_BLOCKS
 
     is_cast_out = out_dtype != accum_dtype
@@ -89,6 +91,8 @@ def flash_attention_fwd(
 
     if transpose_scores:
         assert BR == 2 * VL and not manual_schedule and not return_lse
+    if split_kv:
+        assert transpose_scores and num_blocks is not None and not is_cast_out
 
     # -- shared T.macros (capture the compile-time locals above) -------------
 
@@ -416,6 +420,129 @@ def flash_attention_fwd(
     prob_slice = score_slice if transpose_scores else (ROWS + 1, BC)
     kv_versions = PIPELINE_STAGES if transpose_scores else 3
 
+    TOTAL_TASKS = NUM_M_TILES * NUM_KV_BLOCKS
+    PARTIAL_ROWS = (NUM_M_TILES + NUM_BLOCKS - 1) * BR
+
+    @T.macro
+    def forward(Q, K, V, O, LSE):
+        with T.Kernel(NUM_BLOCKS) as bx:
+            Q_shared = T.alloc_l1((BR, D), dtype)
+            K_shared = T.alloc_l1((BC, D), dtype)
+            V_shared = T.alloc_l1((D, BC), dtype)
+            P_shared = T.alloc_l1(score_tile, dtype)
+
+            qk_a_l0 = T.alloc_l0a((BC if transpose_scores else BR, D), dtype)
+            qk_b_l0 = T.alloc_l0b((BR if transpose_scores else BC, D), dtype)
+            pv_a_l0 = T.alloc_l0a((BR, BC), dtype)
+            pv_b_l0 = T.alloc_l0b((D, BC), dtype)
+            qk_acc_l0c = T.alloc_l0c(score_tile, accum_dtype)
+            pv_acc_l0c = T.alloc_l0c((BR, D), accum_dtype)
+
+            S_ub = T.alloc_shared(score_slice, accum_dtype)
+            P_nz_ub = T.alloc_shared(prob_slice, dtype)
+            if not transpose_scores:
+                T.annotate_layout({P_nz_ub: make_ascend_compact_nz_layout(P_nz_ub)})
+            O_tmp_ub = T.alloc_shared((ROWS, D), accum_dtype)
+            O_ub = T.alloc_shared((ROWS, D), accum_dtype)
+            m_ub = T.alloc_shared((ROWS,), accum_dtype)
+            l_ub = T.alloc_shared((ROWS,), accum_dtype)
+            alpha_ub = T.alloc_shared((ROWS,), accum_dtype)
+            old_m_ub = T.alloc_shared((ROWS,), accum_dtype)
+            row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)
+            T.annotate_buffer_versions(
+                {
+                    K_shared: kv_versions,
+                    V_shared: kv_versions,
+                    qk_acc_l0c: 2,
+                    pv_acc_l0c: 2,
+                    S_ub: kv_versions,
+                    P_nz_ub: 2,
+                    alpha_ub: kv_versions,
+                    O_tmp_ub: 2,
+                }
+            )
+
+            if split_kv:
+                flat_begin = bx * TOTAL_TASKS // NUM_BLOCKS
+                flat_end = (bx + 1) * TOTAL_TASKS // NUM_BLOCKS
+                first_tile = flat_begin // NUM_KV_BLOCKS
+                tile_count = T.ceildiv(flat_end, NUM_KV_BLOCKS) - first_tile
+            else:
+                first_tile = bx * M_TILES_PER_BLOCK
+                tile_count = M_TILES_PER_BLOCK
+
+            for local_mt in T.serial(tile_count):
+                mt = first_tile + local_mt
+                if split_kv:
+                    kv_begin = T.max(flat_begin - mt * NUM_KV_BLOCKS, 0)
+                    kv_end = T.min(flat_end - mt * NUM_KV_BLOCKS, NUM_KV_BLOCKS)
+                else:
+                    kv_begin = 0
+                    kv_end = NUM_KV_BLOCKS
+                T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
+
+                if transpose_scores:
+                    T.copy(Q_shared, qk_b_l0)
+
+                init_m_l(m_ub, l_ub)
+                clear_O_ub(O_ub)
+
+                for kv in T.Pipelined(
+                    kv_end - kv_begin,
+                    num_stages=PIPELINE_STAGES,
+                    annotations={"enable_offset": True},
+                ):
+                    kv_step(
+                        kv_begin + kv,
+                        K,
+                        V,
+                        Q_shared,
+                        K_shared,
+                        V_shared,
+                        P_shared,
+                        qk_a_l0,
+                        qk_b_l0,
+                        pv_a_l0,
+                        pv_b_l0,
+                        qk_acc_l0c,
+                        pv_acc_l0c,
+                        S_ub,
+                        P_nz_ub,
+                        O_tmp_ub,
+                        O_ub,
+                        m_ub,
+                        l_ub,
+                        alpha_ub,
+                        old_m_ub,
+                        row_sum_ub,
+                    )
+
+                if split_kv:
+                    slot = mt + bx
+                    store_lse(slot, LSE, m_ub, l_ub, row_sum_ub)
+                    finalize_fp32(slot, O, O_ub, l_ub)
+                elif is_cast_out:
+                    # Byte reinterpretation only: aliases O_ub, consumes no extra
+                    # UB capacity or buffer versions.
+                    O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
+                    finalize_cast(mt, O, O_ub, O_cast_ub, l_ub)
+                else:
+                    finalize_fp32(mt, O, O_ub, l_ub)
+
+    if split_kv:
+
+        @T.prim_func
+        def partial(
+            Q: T.Buffer((q_len, D), dtype),
+            K: T.Buffer((kv_len, D), dtype),
+            V: T.Buffer((kv_len, D), dtype),
+            O: T.Buffer((PARTIAL_ROWS, D), accum_dtype),
+            LSE: T.Buffer((PARTIAL_ROWS,), accum_dtype),
+        ):
+            forward(Q, K, V, O, LSE)
+
+        return partial
+
     if not return_lse:
 
         @T.prim_func
@@ -425,90 +552,7 @@ def flash_attention_fwd(
             V: T.Buffer((kv_len, D), dtype),
             O: T.Buffer((q_len, D), out_dtype),
         ):
-            with T.Kernel(NUM_BLOCKS) as bx:
-                Q_shared = T.alloc_l1((BR, D), dtype)
-                K_shared = T.alloc_l1((BC, D), dtype)
-                V_shared = T.alloc_l1((D, BC), dtype)
-                P_shared = T.alloc_l1(score_tile, dtype)
-
-                qk_a_l0 = T.alloc_l0a((BC if transpose_scores else BR, D), dtype)
-                qk_b_l0 = T.alloc_l0b((BR if transpose_scores else BC, D), dtype)
-                pv_a_l0 = T.alloc_l0a((BR, BC), dtype)
-                pv_b_l0 = T.alloc_l0b((D, BC), dtype)
-                qk_acc_l0c = T.alloc_l0c(score_tile, accum_dtype)
-                pv_acc_l0c = T.alloc_l0c((BR, D), accum_dtype)
-
-                S_ub = T.alloc_shared(score_slice, accum_dtype)
-                P_nz_ub = T.alloc_shared(prob_slice, dtype)
-                if not transpose_scores:
-                    T.annotate_layout({P_nz_ub: make_ascend_compact_nz_layout(P_nz_ub)})
-                O_tmp_ub = T.alloc_shared((ROWS, D), accum_dtype)
-                O_ub = T.alloc_shared((ROWS, D), accum_dtype)
-                m_ub = T.alloc_shared((ROWS,), accum_dtype)
-                l_ub = T.alloc_shared((ROWS,), accum_dtype)
-                alpha_ub = T.alloc_shared((ROWS,), accum_dtype)
-                old_m_ub = T.alloc_shared((ROWS,), accum_dtype)
-                row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)
-                T.annotate_buffer_versions(
-                    {
-                        K_shared: kv_versions,
-                        V_shared: kv_versions,
-                        qk_acc_l0c: 2,
-                        pv_acc_l0c: 2,
-                        S_ub: kv_versions,
-                        P_nz_ub: 2,
-                        alpha_ub: kv_versions,
-                        O_tmp_ub: 2,
-                    }
-                )
-
-                for local_mt in T.serial(M_TILES_PER_BLOCK):
-                    mt = bx * M_TILES_PER_BLOCK + local_mt
-                    T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
-
-                    if transpose_scores:
-                        T.copy(Q_shared, qk_b_l0)
-
-                    init_m_l(m_ub, l_ub)
-                    clear_O_ub(O_ub)
-
-                    for kv in T.Pipelined(
-                        NUM_KV_BLOCKS,
-                        num_stages=PIPELINE_STAGES,
-                        annotations={"enable_offset": True},
-                    ):
-                        kv_step(
-                            kv,
-                            K,
-                            V,
-                            Q_shared,
-                            K_shared,
-                            V_shared,
-                            P_shared,
-                            qk_a_l0,
-                            qk_b_l0,
-                            pv_a_l0,
-                            pv_b_l0,
-                            qk_acc_l0c,
-                            pv_acc_l0c,
-                            S_ub,
-                            P_nz_ub,
-                            O_tmp_ub,
-                            O_ub,
-                            m_ub,
-                            l_ub,
-                            alpha_ub,
-                            old_m_ub,
-                            row_sum_ub,
-                        )
-
-                    if is_cast_out:
-                        # Byte reinterpretation only: aliases O_ub, consumes no extra
-                        # UB capacity or buffer versions.
-                        O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
-                        finalize_cast(mt, O, O_ub, O_cast_ub, l_ub)
-                    else:
-                        finalize_fp32(mt, O, O_ub, l_ub)
+            forward(Q, K, V, O, O)
 
         return main
 
