@@ -91,6 +91,7 @@ def flash_attention_fwd(
 
     if transpose_scores:
         assert BR == 2 * VL and not manual_schedule and not return_lse
+        assert math.isfinite(scale) and scale > 0
     if split_kv:
         assert transpose_scores and num_blocks is not None and not is_cast_out
 
@@ -258,7 +259,7 @@ def flash_attention_fwd(
         qk_acc_l0c,
         pv_acc_l0c,
         S_ub,
-        P_ub,
+        P_nz_ub,
         O_tmp_ub,
         O_ub,
         m_ub,
@@ -269,42 +270,59 @@ def flash_attention_fwd(
     ):
         T.copy(K[kv * BC : (kv + 1) * BC, 0:D], K_shared)
         T.copy(K_shared, k_l0a)
-        T.gemm(k_l0a, q_l0b, qk_acc_l0c, transpose_B=True, clear_accum=True)
-        T.dual_copy(qk_acc_l0c, S_ub)
+        T.gemm(k_l0a, q_l0b, qk_acc_l0c, transpose_B=True, clear_accum=True, unit_flag_ctrl=3)
+        T.dual_copy(qk_acc_l0c, S_ub, unit_flag_ctrl=3)
 
-        # Each SIMD lane owns one query. The four chains reduce disjoint KV rows.
-        with T.SimdVF():
+        with T.SimdVF(latency=1000):
             mask = S.pset(32, "PAT_ALL")
-            maxima = S.alloc_local((4,), accum_dtype)
-            sums = S.alloc_local((4,), accum_dtype)
-            old_max = S.vld(m_ub[0], "NORM")
-            for j in T.Unroll(4, explicit=True):
-                maxima[j] = old_max
-                sums[j] = S.vdup(T.float32(0.0), accum_dtype, mask)
-            for i in range(BC // 4):
-                for j in T.Unroll(4, explicit=True):
-                    score = S.vmuls(S.vld(S_ub[4 * i + j, 0], "NORM"), T.float32(scale), mask)
-                    maxima[j] = S.vmax(maxima[j], score, mask)
-            new_max = S.vmax(S.vmax(maxima[0], maxima[1], mask), S.vmax(maxima[2], maxima[3], mask), mask)
-            alpha = S.vexpdif(old_max, new_max, mask)
-            for i in range(BC // 4):
-                for j in T.Unroll(4, explicit=True):
-                    score = S.vmuls(S.vld(S_ub[4 * i + j, 0], "NORM"), T.float32(scale), mask)
-                    weight = S.vexpdif(score, new_max, mask)
-                    sums[j] = S.vadd(sums[j], weight, mask)
-                    S.vsts(P_ub[4 * i + j, 0], S.vcvt(weight, dtype, mask), mask, "PK_B32")
-            total = S.vadd(S.vadd(sums[0], sums[1], mask), S.vadd(sums[2], sums[3], mask), mask)
-            history = S.vmul(S.vld(l_ub[0], "NORM"), alpha, mask)
-            S.vsts(l_ub[0], S.vadd(history, total, mask), mask, "NORM_B32")
-            S.vsts(m_ub[0], new_max, mask, "NORM_B32")
+            previous_max = S.vld(m_ub[0], "NORM")
+            packed_mask = S.pset(16, "PAT_VL64")
+            probability_ptr = S.make_ubuf_ptr(T.access_ptr(P_nz_ub[0, 0], "w", BC + 1, ROWS), "bfloat16")
+            maximum = S.alloc_local((4,), accum_dtype)
+            for i in T.unroll(4, explicit=True):
+                maximum[i] = S.vdup(-T.infinity(accum_dtype), accum_dtype, mask)
+            for j in range(0, BC, 4):
+                for i in T.unroll(4, explicit=True):
+                    score = S.vld(S_ub[j + i, 0], "NORM")
+                    maximum[i] = S.vmax(maximum[i], score, mask)
+            maximum01 = S.vmax(maximum[0], maximum[1], mask)
+            maximum23 = S.vmax(maximum[2], maximum[3], mask)
+            scaled_max = S.vmuls(S.vmax(maximum01, maximum23, mask), T.float32(scale), mask)
+            next_max = S.vmax(previous_max, scaled_max, mask)
+            alpha = S.vexpdif(previous_max, next_max, mask)
+            S.vsts(m_ub[0], next_max, mask, "NORM_B32")
             S.vsts(alpha_ub[0], alpha, mask, "NORM_B32")
+            sums = S.alloc_local((4,), accum_dtype)
+            for i in T.unroll(4, explicit=True):
+                sums[i] = S.vdup(T.float32(0), accum_dtype, mask)
+            for j in range(0, BC, 4):
+                for i in T.unroll(4, explicit=True):
+                    value = S.vmuls(S.vld(S_ub[j + i, 0], "NORM"), T.float32(scale), mask)
+                    probability = S.vexpdif(value, next_max, mask)
+                    sums[i] = S.vadd(sums[i], probability, mask)
+                    cast = S.vcvt(probability, "bfloat16", mask, part=0)
+                    packed_bits = S.vpack(T.reinterpret(cast, "uint32x64"), part=0)
+                    probability_ptr = S.vsstb(
+                        T.reinterpret(packed_bits, "bfloat16x128"),
+                        probability_ptr,
+                        T.int32(BC + 1 << 16 | 1),
+                        packed_mask,
+                        update=True,
+                    )
+            sum01 = S.vadd(sums[0], sums[1], mask)
+            sum23 = S.vadd(sums[2], sums[3], mask)
+            block_sum = S.vadd(sum01, sum23, mask)
+            denominator = S.alloc_var(accum_dtype)
+            denominator = S.vld(l_ub[0], "NORM")
+            S.vmadd(denominator, alpha, block_sum, mask)
+            S.vsts(l_ub[0], denominator, mask, "NORM_B32")
 
-        T.dual_copy(P_ub, P_shared)
-        T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared, transpose=True)
-        T.copy(P_shared, pv_a_l0, transpose=True)
+        T.dual_copy(P_nz_ub[0:BC, 0:ROWS], P_shared)
+        T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared)
+        T.copy(P_shared, pv_a_l0)
         T.copy(V_shared, pv_b_l0)
-        T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_B=True, clear_accum=True)
-        T.dual_copy(pv_acc_l0c, O_tmp_ub)
+        T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_A=True, clear_accum=True, unit_flag_ctrl=3)
+        T.dual_copy(pv_acc_l0c, O_tmp_ub, unit_flag_ctrl=3)
         accumulate_output(O_tmp_ub, O_ub, alpha_ub)
 
     @T.macro
@@ -417,7 +435,9 @@ def flash_attention_fwd(
         kv_step = kv_query_lanes
     score_tile = (BC, BR) if transpose_scores else (BR, BC)
     score_slice = (BC, ROWS) if transpose_scores else (ROWS, BC)
-    prob_slice = score_slice if transpose_scores else (ROWS + 1, BC)
+    prob_slice = (BC + 1, ROWS) if transpose_scores else (ROWS + 1, BC)
+    v_tile = (BC, D) if transpose_scores else (D, BC)
+    pv_a_tile = (BC, BR) if transpose_scores else (BR, BC)
     kv_versions = PIPELINE_STAGES if transpose_scores else 3
 
     TOTAL_TASKS = NUM_M_TILES * NUM_KV_BLOCKS
@@ -428,20 +448,19 @@ def flash_attention_fwd(
         with T.Kernel(NUM_BLOCKS) as bx:
             Q_shared = T.alloc_l1((BR, D), dtype)
             K_shared = T.alloc_l1((BC, D), dtype)
-            V_shared = T.alloc_l1((D, BC), dtype)
+            V_shared = T.alloc_l1(v_tile, dtype)
             P_shared = T.alloc_l1(score_tile, dtype)
 
             qk_a_l0 = T.alloc_l0a((BC if transpose_scores else BR, D), dtype)
             qk_b_l0 = T.alloc_l0b((BR if transpose_scores else BC, D), dtype)
-            pv_a_l0 = T.alloc_l0a((BR, BC), dtype)
-            pv_b_l0 = T.alloc_l0b((D, BC), dtype)
+            pv_a_l0 = T.alloc_l0a(pv_a_tile, dtype)
+            pv_b_l0 = T.alloc_l0b(v_tile, dtype)
             qk_acc_l0c = T.alloc_l0c(score_tile, accum_dtype)
             pv_acc_l0c = T.alloc_l0c((BR, D), accum_dtype)
 
             S_ub = T.alloc_shared(score_slice, accum_dtype)
             P_nz_ub = T.alloc_shared(prob_slice, dtype)
-            if not transpose_scores:
-                T.annotate_layout({P_nz_ub: make_ascend_compact_nz_layout(P_nz_ub)})
+            T.annotate_layout({P_nz_ub: make_ascend_compact_nz_layout(P_nz_ub)})
             O_tmp_ub = T.alloc_shared((ROWS, D), accum_dtype)
             O_ub = T.alloc_shared((ROWS, D), accum_dtype)
             m_ub = T.alloc_shared((ROWS,), accum_dtype)
@@ -457,7 +476,7 @@ def flash_attention_fwd(
                     pv_acc_l0c: 2,
                     S_ub: kv_versions,
                     P_nz_ub: 2,
-                    alpha_ub: kv_versions,
+                    alpha_ub: 3,
                     O_tmp_ub: 2,
                 }
             )
