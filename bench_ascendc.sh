@@ -11,6 +11,14 @@ git init -q "$scratch"
 git -C "$scratch" fetch --depth=1 https://gitcode.com/leonardzzZ/tilelang-op-tests.git "$ref"
 git -C "$scratch" checkout -q --detach FETCH_HEAD
 
+if [[ "${MHA_IMPL:-q4}" == pr1 ]]; then
+    pr1=7bbe1a4137dacf95b2864560a15f3976a6a22328
+    git init -q "$scratch/pr1"
+    git -C "$scratch/pr1" fetch -q --depth=1 https://github.com/dangyw18/tilelang.git "$pr1"
+    git -C "$scratch/pr1" show FETCH_HEAD:examples/ascend/flash_attention/core.py > "$scratch/pr1/core.py"
+    printf 'MHA implementation: PR #1 (%s)\n' "$pr1"
+fi
+
 cd "$scratch"
 PERF_ASSERT_FASTER="${PERF_ASSERT_FASTER:-0}" PERF_ROUNDS="${PERF_ROUNDS:-3}" MHA_FA_BASELINE=1 \
     python - "$repo_dir" "$@" <<'PY'
@@ -29,6 +37,13 @@ import test_mha
 
 
 def build_optimized_kernel(cfg, q_len, kv_len):
+    if os.getenv("MHA_IMPL") == "pr1":
+        from pr1.core import build
+
+        output_dir = Path("pr1-kernels") / f"q{q_len}-k{kv_len}"
+        if cfg.get("dynamic"):
+            return build(None, None, output_dir)
+        return build(q_len, kv_len, output_dir)
     if cfg.get("dynamic"):
         return compile_mha()
     return compile_mha(q_len, kv_len, num_blocks=cfg.get("num_blocks"))
@@ -63,6 +78,7 @@ class ProfileStages:
                 launches.setdefault(name, partial(kernel, *inputs))
                 return result
 
+            launch.get_kernel_source = kernel.get_kernel_source
             return launch
 
         with patch.object(tilelang, "compile", capture_compile):
