@@ -35,6 +35,10 @@ def build_optimized_kernel(cfg, q_len, kv_len):
 
 
 class ProfileStages:
+    def __init__(self, profile, source_dir):
+        self.profile = profile
+        self.source_dir = source_dir
+
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_call(self, item):
         import torch
@@ -47,6 +51,12 @@ class ProfileStages:
         def capture_compile(program, *args, **kwargs):
             kernel = compile_kernel(program, *args, **kwargs)
             name = str(program.attrs["global_symbol"])
+            if self.source_dir is not None:
+                target = self.source_dir / f"{item.callspec.id}-{name}.cpp"
+                target.write_text(kernel.get_kernel_source(), encoding="utf-8")
+                print(f"[source][{name}] {target}")
+            if not self.profile:
+                return kernel
 
             def launch(*inputs):
                 result = kernel(*inputs)
@@ -74,8 +84,16 @@ class RequireMeasurements:
 
 
 test_mha.build_mha_kernel = build_optimized_kernel
+plugins = [RequireMeasurements()]
+profile = os.getenv("PROFILE_STAGES") == "1"
+source_dir = os.getenv("KERNEL_SOURCE_DIR")
+if source_dir:
+    source_dir = (Path(sys.argv[1]) / source_dir).resolve()
+    source_dir.mkdir(parents=True, exist_ok=True)
+if profile or source_dir:
+    plugins.append(ProfileStages(profile, source_dir))
 raise SystemExit(pytest.main(
     ["--noconftest", "-v", "-s", "-rs", "mha/test_mha_baseline.py", *sys.argv[2:]],
-    plugins=[RequireMeasurements(), *([ProfileStages()] if os.getenv("PROFILE_STAGES") == "1" else [])],
+    plugins=plugins,
 ))
 PY
