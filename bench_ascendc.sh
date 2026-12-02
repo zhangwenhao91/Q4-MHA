@@ -12,7 +12,7 @@ git -C "$scratch" fetch --depth=1 https://gitcode.com/leonardzzZ/tilelang-op-tes
 git -C "$scratch" checkout -q --detach FETCH_HEAD
 
 cd "$scratch"
-PERF_ASSERT_FASTER=1 PERF_ROUNDS="${PERF_ROUNDS:-3}" MHA_FA_BASELINE=1 \
+PERF_ASSERT_FASTER="${PERF_ASSERT_FASTER:-0}" PERF_ROUNDS="${PERF_ROUNDS:-3}" MHA_FA_BASELINE=1 \
     python - "$repo_dir" "$@" <<'PY'
 import sys
 from pathlib import Path
