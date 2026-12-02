@@ -33,7 +33,8 @@ def _merge_partials(q_len, kv_len, cores):
     q_tiles = T.ceildiv(q_len, tile)
     kv_tiles = kv_len // tile
     tasks = q_tiles * kv_tiles
-    partial_rows = (q_tiles + cores - 1) * tile
+    # The binder cannot recover q_len from the padded workspace extent.
+    partial_rows = T.dynamic("partial_rows") if not isinstance(q_len, int) else (q_tiles + cores - 1) * tile
 
     @T.prim_func
     def merge(
