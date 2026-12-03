@@ -11,7 +11,7 @@ git init -q "$scratch"
 git -C "$scratch" fetch --depth=1 https://gitcode.com/leonardzzZ/tilelang-op-tests.git "$ref"
 git -C "$scratch" checkout -q --detach FETCH_HEAD
 
-if [[ "${MHA_IMPL:-q4}" == pr1 ]]; then
+if [[ "${MHA_IMPL:-q4}" == pr1 || "${"$"}{MHA_IMPL:-q4}" == compare ]]; then
     pr1=7bbe1a4137dacf95b2864560a15f3976a6a22328
     git init -q "$scratch/pr1"
     git -C "$scratch/pr1" fetch -q --depth=1 https://github.com/dangyw18/tilelang.git "$pr1"
@@ -37,16 +37,50 @@ import test_mha
 
 
 def build_optimized_kernel(cfg, q_len, kv_len):
-    if os.getenv("MHA_IMPL") == "pr1":
-        from pr1.core import build
+    mode = os.getenv("MHA_IMPL", "q4")
+    if mode not in ("q4", "pr1", "compare"):
+        raise ValueError(f"Unknown MHA_IMPL: {mode}")
+    dynamic = cfg.get("dynamic")
+    lengths = (None, None) if dynamic else (q_len, kv_len)
+    if mode == "q4":
+        return compile_mha(*lengths, num_blocks=cfg.get("num_blocks"))
 
-        output_dir = Path("pr1-kernels") / f"q{q_len}-k{kv_len}"
-        if cfg.get("dynamic"):
-            return build(None, None, output_dir)
-        return build(q_len, kv_len, output_dir)
-    if cfg.get("dynamic"):
-        return compile_mha()
-    return compile_mha(q_len, kv_len, num_blocks=cfg.get("num_blocks"))
+    from pr1.core import build
+
+    reference = build(*lengths, Path("pr1-kernels") / f"q{q_len}-k{kv_len}")
+    if mode == "pr1":
+        return reference
+
+    import statistics
+    import torch
+    from tilelang.profiler import do_bench
+
+    current = compile_mha(*lengths, num_blocks=cfg.get("num_blocks"))
+    measured = False
+
+    def compare(*inputs):
+        nonlocal measured
+        if not measured:
+            candidates = [("q4", partial(current, *inputs)), ("pr1", partial(reference, *inputs))]
+            samples = {"q4": [], "pr1": []}
+            for name, run in candidates:
+                run()
+            torch.npu.synchronize()
+            rounds = max(1, int(os.environ["PERF_ROUNDS"]))
+            for index in range(rounds):
+                for name, run in candidates[::1 if index % 2 == 0 else -1]:
+                    elapsed = do_bench(
+                        run, backend="msprof", device=torch.device("npu"),
+                        _n_warmup=2, _n_repeat=5, early_stop_baseline=None,
+                    )
+                    samples[name].append(float(elapsed) * 1000)
+            q4 = statistics.median(samples["q4"])
+            pr1 = statistics.median(samples["pr1"])
+            print(f"[paired] q{q_len}-k{kv_len}: Q4 {q4:.3f} us | PR #1 {pr1:.3f} us | Q4 / PR #1 {q4/pr1:.4f}x")
+            measured = True
+        return current(*inputs)
+
+    return compare
 
 
 class ProfileStages:
