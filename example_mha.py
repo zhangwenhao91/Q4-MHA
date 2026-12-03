@@ -80,7 +80,7 @@ def _merge_partials(q_len, kv_len, cores):
     return merge
 
 
-def compile_mha(q_len=None, kv_len=None, *, num_blocks=None):
+def compile_mha(q_len=None, kv_len=None, *, num_blocks=None, num_stages=2):
     """Build a launcher with a direct path and a balanced split-KV path."""
     from functools import lru_cache
     import torch
@@ -96,7 +96,7 @@ def compile_mha(q_len=None, kv_len=None, *, num_blocks=None):
             kv_dim,
             out_dtype="float32",
             num_blocks=cores,
-            tiling=FwdTiling(num_stages=2),
+            tiling=FwdTiling(num_stages=num_stages),
             transpose_scores=True,
             split_kv=split,
         )

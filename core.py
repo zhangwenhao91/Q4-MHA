@@ -438,7 +438,7 @@ def flash_attention_fwd(
     prob_slice = (BC + 1, ROWS) if transpose_scores else (ROWS + 1, BC)
     v_tile = (BC, D) if transpose_scores else (D, BC)
     pv_a_tile = (BC, BR) if transpose_scores else (BR, BC)
-    kv_versions = PIPELINE_STAGES if transpose_scores else 3
+    kv_versions = 2 if transpose_scores else 3
 
     TOTAL_TASKS = NUM_M_TILES * NUM_KV_BLOCKS
     PARTIAL_ROWS = (NUM_M_TILES + NUM_BLOCKS - 1) * BR

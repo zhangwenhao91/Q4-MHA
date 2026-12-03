@@ -38,31 +38,37 @@ import test_mha
 
 def build_optimized_kernel(cfg, q_len, kv_len):
     mode = os.getenv("MHA_IMPL", "q4")
-    if mode not in ("q4", "pr1", "compare"):
+    if mode not in ("q4", "pr1", "compare", "stages"):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")
     dynamic = cfg.get("dynamic")
     lengths = (None, None) if dynamic else (q_len, kv_len)
+    num_blocks = cfg.get("num_blocks")
     if mode == "q4":
-        return compile_mha(*lengths, num_blocks=cfg.get("num_blocks"))
+        return compile_mha(*lengths, num_blocks=num_blocks)
 
-    from pr1.core import build
+    if mode == "stages":
+        reference = compile_mha(*lengths, num_blocks=num_blocks, num_stages=3)
+        current_name, reference_name = "2-stage", "3-stage"
+    else:
+        from pr1.core import build
 
-    reference = build(*lengths, Path("pr1-kernels") / f"q{q_len}-k{kv_len}")
-    if mode == "pr1":
-        return reference
+        reference = build(*lengths, Path("pr1-kernels") / f"q{q_len}-k{kv_len}")
+        if mode == "pr1":
+            return reference
+        current_name, reference_name = "Q4", "PR #1"
 
     import statistics
     import torch
     from tilelang.profiler import do_bench
 
-    current = compile_mha(*lengths, num_blocks=cfg.get("num_blocks"))
+    current = compile_mha(*lengths, num_blocks=num_blocks)
     measured = False
 
     def compare(*inputs):
         nonlocal measured
         if not measured:
-            candidates = [("q4", partial(current, *inputs)), ("pr1", partial(reference, *inputs))]
-            samples = {"q4": [], "pr1": []}
+            candidates = [(current_name, partial(current, *inputs)), (reference_name, partial(reference, *inputs))]
+            samples = {name: [] for name, _ in candidates}
             for name, run in candidates:
                 run()
             torch.npu.synchronize()
@@ -74,9 +80,13 @@ def build_optimized_kernel(cfg, q_len, kv_len):
                         _n_warmup=2, _n_repeat=5, early_stop_baseline=None,
                     )
                     samples[name].append(float(elapsed) * 1000)
-            q4 = statistics.median(samples["q4"])
-            pr1 = statistics.median(samples["pr1"])
-            print(f"[paired] q{q_len}-k{kv_len}: Q4 {q4:.3f} us | PR #1 {pr1:.3f} us | Q4 / PR #1 {q4/pr1:.4f}x")
+            current_us = statistics.median(samples[current_name])
+            reference_us = statistics.median(samples[reference_name])
+            if mode == "stages":
+                print(f"[speedup] 2-stage vs 3-stage: {reference_us / current_us:.4f}x")
+            print(f"[paired] q{q_len}-k{kv_len}: {current_name} {current_us:.3f} us | "
+                  f"{reference_name} {reference_us:.3f} us | "
+                  f"{current_name} / {reference_name} {current_us / reference_us:.4f}x")
             measured = True
         return current(*inputs)
 
