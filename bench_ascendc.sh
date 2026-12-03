@@ -11,7 +11,7 @@ git init -q "$scratch"
 git -C "$scratch" fetch --depth=1 https://gitcode.com/leonardzzZ/tilelang-op-tests.git "$ref"
 git -C "$scratch" checkout -q --detach FETCH_HEAD
 
-if [[ "${MHA_IMPL:-q4}" == pr1 || "${"$"}{MHA_IMPL:-q4}" == compare ]]; then
+if [[ "${MHA_IMPL:-q4}" == pr1 || "${MHA_IMPL:-q4}" == compare ]]; then
     pr1=7bbe1a4137dacf95b2864560a15f3976a6a22328
     git init -q "$scratch/pr1"
     git -C "$scratch/pr1" fetch -q --depth=1 https://github.com/dangyw18/tilelang.git "$pr1"
