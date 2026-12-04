@@ -19,12 +19,26 @@ if [[ "${MHA_IMPL:-q4}" == pr1 || "${MHA_IMPL:-q4}" == compare ]]; then
     printf 'MHA implementation: PR #1 (%s)\n' "$pr1"
 fi
 
+case "${MHA_IMPL:-q4}" in
+    fork-balance-only) fork_revision=425840bb08a5bb37bc429862ec1835ce7c364c9e ;;
+    fork-balance-kqt) fork_revision=e6043b56143d7f838636c1144bb3f8018976ff12 ;;
+esac
+if [[ -n "${fork_revision:-}" ]]; then
+    fork_dir="$scratch/fork-mha"
+    git init -q "$fork_dir"
+    git -C "$fork_dir" fetch -q --depth=1 https://github.com/zhangwenhao91/tilelang-asc.git "$fork_revision"
+    for file in core.py example_mha.py; do
+        git -C "$fork_dir" show "FETCH_HEAD:examples/ascend/flash_attention/$file" > "$fork_dir/$file"
+    done
+    printf "MHA implementation: %s (%s)\n" "$MHA_IMPL" "$fork_revision"
+fi
+
 cd "$scratch"
 PERF_ASSERT_FASTER="${PERF_ASSERT_FASTER:-0}" PERF_ROUNDS="${PERF_ROUNDS:-3}" MHA_FA_BASELINE=1 \
     python - "$repo_dir" "$@" <<'PY'
 import os
 import sys
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,8 +50,23 @@ from example_mha import compile_mha
 import test_mha
 
 
+@lru_cache(maxsize=1)
+def fork_launcher():
+    from bench_ablation import load_module
+
+    directory = Path("fork-mha")
+    core = load_module(directory, "fork_mha_core", (directory / "core.py").read_text(encoding="utf-8"))
+    with patch.dict(sys.modules, {"core": core}):
+        example = load_module(directory, "fork_mha_example", (directory / "example_mha.py").read_text(encoding="utf-8"))
+    return example.compile_mha
+
+
 def build_optimized_kernel(cfg, q_len, kv_len):
     mode = os.getenv("MHA_IMPL", "q4")
+    if mode in ("fork-balance-only", "fork-balance-kqt"):
+        lengths = (None, None) if cfg.get("dynamic") else (q_len, kv_len)
+        return fork_launcher()(*lengths, num_blocks=cfg.get("num_blocks"))
+
     balance_controls = {
         "balance-nz-pv": "balance-only",
         "balance-two-stages": "balance-only",
