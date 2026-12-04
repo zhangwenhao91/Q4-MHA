@@ -157,21 +157,13 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
     elif name == "direct-dispatch":
         launcher = replace(launcher, "split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)", "split = True")
     elif name == "two-owner-merge":
-        launcher = replace(
-            launcher,
-            "            if first != last:\n                step = start + tile",
-            "            T.copy(LSE[start : start + rows], merged_lse)\n"
-            "            for offset in T.serial(last - first):\n"
-            "                step = start + (offset + 1) * tile",
-        )
-        launcher = replace(launcher, "                T.copy(LSE[start : start + rows], merged_lse)\n", "")
-        launcher = replace(
-            launcher,
-            "                    S.vsts(part_lse[0], S.vdiv(wb, S.vadd(wa, wb, mask), mask), mask)",
-            "                    total = S.vadd(wa, wb, mask)\n"
-            "                    S.vsts(merged_lse[0], S.vadd(common, S.vln(total, mask), mask), mask)\n"
-            "                    S.vsts(part_lse[0], S.vdiv(wb, total, mask), mask)",
-        )
+        # Match PR #1's fixed two-read strategy. Read the first slot twice
+        # for a one-owner tile, so its LSE weighting leaves the output intact.
+        start = launcher.index("            if first != last:")
+        end = launcher.index("            T.copy(accum, O[", start)
+        body = launcher[start:end].splitlines(keepends=True)
+        body[1] = "                step = (mt + last) * tile + bx % 2 * rows\n"
+        launcher = launcher[:start] + "".join(line[4:] for line in body[1:]) + launcher[end:]
     else:
         source = variant_source(name, source)
 
