@@ -218,7 +218,7 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
 
     launcher = (ROOT / "example_mha.py").read_text(encoding="utf-8")
     source = (ROOT / "core.py").read_text(encoding="utf-8")
-    balanced_baseline = name in ("balance-only", "balance-nz-pv")
+    balanced_baseline = name in ("balance-only", "balance-nz-pv", "balance-two-stages")
     if balanced_baseline:
         source = balance_only_source(base)
         if name == "balance-nz-pv":
@@ -244,7 +244,8 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
     core = load_module(directory, "ablation_core_" + name.replace("-", "_"), source)
     with patch.dict(sys.modules, {"core": core}):
         example = load_module(directory, "ablation_example_" + name.replace("-", "_"), launcher)
-    return example.compile_mha(q_len, kv_len, num_stages=3 if balanced_baseline else 2)
+    num_stages = 3 if name in ("balance-only", "balance-nz-pv") else 2
+    return example.compile_mha(q_len, kv_len, num_stages=num_stages)
 
 
 def bench_us(run):
