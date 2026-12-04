@@ -1,0 +1,207 @@
+"""Pairwise Ascend MHA ablations. Run on an Ascend NPU with CANN loaded."""
+
+import argparse
+import importlib.util
+import statistics
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import tilelang
+import tilelang.ascend.language as T
+import torch
+import torch_npu  # noqa: F401
+from tilelang.profiler import do_bench
+
+from example_mha import compile_mha
+
+ROOT = Path(__file__).resolve().parent
+BASE = "49a51226eb4068d5c0bf205cee886d2a7dcf0b05"
+SOURCE_DIR = "examples/ascend/flash_attention"
+CASES = {
+    "baseline": (4096, 4096),
+    "score-layout": (7168, 7168),
+    "q-resident": (7168, 7168),
+    "four-chains": (7168, 7168),
+    "scale-after-max": (7168, 7168),
+    "compact-nz": (7168, 7168),
+    "unit-flags": (7168, 7168),
+    "two-stages": (7168, 7168),
+    "balanced": (4096, 4096),
+    "direct-dispatch": (7168, 7168),
+    "fixed-slots": (32768, 32768),
+}
+
+
+def replace(source, old, new, count=1):
+    if source.count(old) != count:
+        raise ValueError(f"Expected {count} occurrences of {old!r}")
+    return source.replace(old, new)
+
+
+def load_module(directory, name, source):
+    path = directory / f"{name}.py"
+    path.write_text(source, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {name: module}):
+        spec.loader.exec_module(module)
+    return module
+
+
+def baseline_source(directory):
+    subprocess.run(["git", "init", "-q", str(directory)], check=True)
+    subprocess.run(
+        ["git", "-C", str(directory), "fetch", "-q", "--depth=1",
+         "https://github.com/dangyw18/tilelang.git", BASE],
+        check=True,
+    )
+    return subprocess.check_output(
+        ["git", "-C", str(directory), "show", f"FETCH_HEAD:{SOURCE_DIR}/core.py"],
+        encoding="utf-8",
+    )
+
+
+def variant_source(name, source):
+    change = partial(replace, source)
+    if name == "q-resident":
+        source = change("                    T.copy(Q_shared, qk_b_l0)\n", "")
+        source = replace(source, "        kv,\n        K,", "        kv,\n        Q_shared,\n        K,")
+        source = replace(source, "        T.copy(K_shared, k_l0a)\n",
+                         "        T.copy(K_shared, k_l0a)\n        T.copy(Q_shared, q_l0b)\n")
+        return replace(source, "                            kv_begin + kv,\n",
+                       "                            kv_begin + kv,\n                            Q_shared,\n")
+    if name == "four-chains":
+        for old, new, count in (
+            ("S.alloc_local((4,), accum_dtype)", "S.alloc_local((1,), accum_dtype)", 2),
+            ("T.unroll(4, explicit=True)", "T.unroll(1, explicit=True)", 4),
+            ("range(0, BC, 4)", "range(0, BC)", 2),
+            ("            maximum01 = S.vmax(maximum[0], maximum[1], mask)\n"
+             "            maximum23 = S.vmax(maximum[2], maximum[3], mask)\n", "", 1),
+            ("S.vmax(maximum01, maximum23, mask)", "maximum[0]", 1),
+            ("            sum01 = S.vadd(sums[0], sums[1], mask)\n"
+             "            sum23 = S.vadd(sums[2], sums[3], mask)\n"
+             "            block_sum = S.vadd(sum01, sum23, mask)", "            block_sum = sums[0]", 1),
+        ):
+            source = replace(source, old, new, count)
+        return source
+    if name == "scale-after-max":
+        source = change('score = S.vld(S_ub[j + i, 0], "NORM")',
+                        'score = S.vmuls(S.vld(S_ub[j + i, 0], "NORM"), T.float32(scale), mask)')
+        return replace(source, "S.vmuls(S.vmax(maximum01, maximum23, mask), T.float32(scale), mask)",
+                       "S.vmax(maximum01, maximum23, mask)")
+    if name == "unit-flags":
+        return change(", unit_flag_ctrl=3", "", 4)
+    if name == "fixed-slots":
+        source = change("    if split_kv:\n        PARTIAL_SLOTS = T.ceildiv(T.ceildiv(TOTAL_TASKS, NUM_BLOCKS), NUM_KV_BLOCKS) + 1\n", "")
+        return replace(source, "                tile_count = PARTIAL_SLOTS",
+                       "                tile_count = T.ceildiv(flat_end, NUM_KV_BLOCKS) - first_tile")
+    if name == "compact-nz":
+        start = source.index("                    cast =")
+        end = source.index("            sum01", start)
+        source = (source[:start] +
+                  '                    S.vsts(P_nz_ub[j + i, 0], S.vcvt(probability, dtype, mask), mask, "PK_B32")\n' +
+                  source[end:])
+        for old, new in (
+            ('            packed_mask = S.pset(16, "PAT_VL64")\n', ""),
+            ('            probability_ptr = S.make_ubuf_ptr(T.access_ptr(P_nz_ub[0, 0], "w", BC + 1, ROWS), "bfloat16")\n', ""),
+            ("            T.annotate_layout({P_nz_ub: make_ascend_compact_nz_layout(P_nz_ub)})\n", ""),
+            ("T.alloc_shared((BC + 1, ROWS), dtype)", "T.alloc_shared((BC, ROWS), dtype)"),
+            ("V_shared = T.alloc_l1((BC, D), dtype)", "V_shared = T.alloc_l1((D, BC), dtype)"),
+            ("pv_a_l0 = T.alloc_l0a((BC, BR), dtype)", "pv_a_l0 = T.alloc_l0a((BR, BC), dtype)"),
+            ("pv_b_l0 = T.alloc_l0b((BC, D), dtype)", "pv_b_l0 = T.alloc_l0b((D, BC), dtype)"),
+            ("T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared)",
+             "T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared, transpose=True)"),
+            ("T.copy(P_shared, pv_a_l0)", "T.copy(P_shared, pv_a_l0, transpose=True)"),
+            ("pv_acc_l0c, transpose_A=True", "pv_acc_l0c, transpose_B=True"),
+        ):
+            source = replace(source, old, new)
+        return source
+    raise ValueError(name)
+
+
+def reference_kernel(name, directory, q_len, kv_len, cores, base):
+    if name in ("baseline", "score-layout"):
+        source = base
+        num_blocks = None
+        if name == "score-layout":
+            # Match the current direct launch, stage count and Q residency.
+            num_blocks = min(cores, q_len // 128)
+            source = replace(source, "        T.copy(Q_shared[0:BR, 0:D], qk_a_l0)\n        T.copy(K_shared", "        T.copy(K_shared")
+            q_copy = "                    T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])\n"
+            source = replace(source, q_copy, q_copy + "                    T.copy(Q_shared, qk_a_l0)\n")
+            for buffer in ("K_shared", "V_shared", "S_ub"):
+                source = replace(source, f"{buffer}: 3,", f"{buffer}: 2,", 2)
+        core = load_module(directory, "baseline_core", source)
+        tiling = core.FwdTiling(num_stages=2 if name == "score-layout" else 3)
+        program = core.flash_attention_fwd(q_len, kv_len, out_dtype="float32", num_blocks=num_blocks, tiling=tiling)
+        return tilelang.compile(program, out_idx=-1,
+                                pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True})
+    if name == "two-stages":
+        return compile_mha(q_len, kv_len, num_stages=3)
+
+    launcher = (ROOT / "example_mha.py").read_text(encoding="utf-8")
+    source = (ROOT / "core.py").read_text(encoding="utf-8")
+    if name == "balanced":
+        launcher = replace(launcher, "launch_cores = cores if split or q_tiles >= cores else None", "launch_cores = None")
+        launcher = replace(launcher, "split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)", "split = False")
+    elif name == "direct-dispatch":
+        launcher = replace(launcher, "split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)", "split = True")
+    else:
+        source = variant_source(name, source)
+
+    core = load_module(directory, "ablation_core", source)
+    with patch.dict(sys.modules, {"core": core}):
+        example = load_module(directory, "ablation_example", launcher)
+    return example.compile_mha(q_len, kv_len)
+
+
+def bench_us(run):
+    return float(do_bench(run, backend="msprof", device=torch.device("npu"),
+                          _n_warmup=2, _n_repeat=5, early_stop_baseline=None)) * 1000
+
+
+@torch.no_grad()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", nargs="+", choices=CASES, default=list(CASES))
+    parser.add_argument("--rounds", type=int, default=5)
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds must be positive")
+    device = torch.device("npu", torch.npu.current_device())
+    cores = torch.npu.get_device_properties(device.index).cube_core_num
+    if cores != 28:
+        parser.error(f"The default cases isolate the intended paths on 28 AIC, found {cores}")
+
+    with TemporaryDirectory() as scratch:
+        directory = Path(scratch)
+        base = baseline_source(directory) if {"baseline", "score-layout"}.intersection(args.only) else None
+        for name in args.only:
+            q_len, kv_len = CASES[name]
+            print(f"[ablation] {name} q={q_len} kv={kv_len}", flush=True)
+            generator = torch.Generator(device="cpu").manual_seed(20260808)
+            inputs = tuple((torch.randn(n, 128, generator=generator) * 0.1).to(torch.bfloat16).to(device)
+                           for n in (q_len, kv_len, kv_len))
+            current = partial(compile_mha(q_len, kv_len), *inputs)
+            control = partial(reference_kernel(name, directory, q_len, kv_len, cores, base), *inputs)
+            expected, actual = current(), control()
+            torch.npu.synchronize()
+            assert actual.shape == expected.shape and actual.dtype == expected.dtype
+            relative = (actual - expected).abs().max().item() / max(expected.abs().max().item(), 1e-30)
+            assert relative < 0.05, f"{name}: control and current disagree, rel={relative}"
+            timings = {"current": [], "control": []}
+            pair = (("current", current), ("control", control))
+            for r in range(args.rounds):
+                for label, run in (pair if r % 2 == 0 else reversed(pair)):
+                    timings[label].append(bench_us(run))
+            optimized, reference = (statistics.median(timings[label]) for label in ("current", "control"))
+            print(f"[result] {name} q={q_len} kv={kv_len} current={optimized:.3f} us "
+                  f"control={reference:.3f} us speedup={reference / optimized:.4f}x rel={relative:.6g}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
