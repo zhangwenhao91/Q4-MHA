@@ -38,7 +38,7 @@ import test_mha
 
 def build_optimized_kernel(cfg, q_len, kv_len):
     mode = os.getenv("MHA_IMPL", "q4")
-    if mode not in ("q4", "pr1", "compare", "stages", "balance-only"):
+    if mode not in ("q4", "pr1", "compare", "stages", "balance-only", "balance-nz-pv"):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")
     dynamic = cfg.get("dynamic")
     lengths = (None, None) if dynamic else (q_len, kv_len)
@@ -46,15 +46,18 @@ def build_optimized_kernel(cfg, q_len, kv_len):
     if mode == "q4":
         return compile_mha(*lengths, num_blocks=num_blocks)
 
-    if mode == "balance-only":
+    if mode in ("balance-only", "balance-nz-pv"):
         from bench_ablation import baseline_source, reference_kernel
 
         directory = Path("balance-only-source")
         directory.mkdir(exist_ok=True)
         baseline = baseline_source(directory)
-        return reference_kernel("balance-only", directory, *lengths, None, baseline)
-
-    if mode == "stages":
+        reference = reference_kernel("balance-only", directory, *lengths, None, baseline)
+        if mode == "balance-only":
+            return reference
+        current = reference_kernel("balance-nz-pv", directory, *lengths, None, baseline)
+        current_name, reference_name = "balance-nz-pv", "balance-only"
+    elif mode == "stages":
         reference = compile_mha(*lengths, num_blocks=num_blocks, num_stages=3)
         current_name, reference_name = "2-stage", "3-stage"
     else:
@@ -69,7 +72,8 @@ def build_optimized_kernel(cfg, q_len, kv_len):
     import torch
     from tilelang.profiler import do_bench
 
-    current = compile_mha(*lengths, num_blocks=num_blocks)
+    if mode != "balance-nz-pv":
+        current = compile_mha(*lengths, num_blocks=num_blocks)
     measured = False
 
     def compare(*inputs):
@@ -77,9 +81,15 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         if not measured:
             candidates = [(current_name, partial(current, *inputs)), (reference_name, partial(reference, *inputs))]
             samples = {name: [] for name, _ in candidates}
-            for name, run in candidates:
-                run()
+            current_output = candidates[0][1]()
+            reference_output = candidates[1][1]()
             torch.npu.synchronize()
+            if mode == "balance-nz-pv":
+                torch.testing.assert_close(current_output, reference_output, rtol=0.05, atol=0.05)
+                error = (current_output - reference_output).abs().max().item()
+                relative = error / max(reference_output.abs().max().item(), 1e-30)
+                assert relative < 0.05, f"balance-nz-pv control disagreement: rel={relative}"
+                print(f"[accuracy] q{q_len}-k{kv_len}: vs balance-only rel={relative:.6g}")
             rounds = max(1, int(os.environ["PERF_ROUNDS"]))
             for index in range(rounds):
                 for name, run in candidates[::1 if index % 2 == 0 else -1]:
@@ -90,8 +100,8 @@ def build_optimized_kernel(cfg, q_len, kv_len):
                     samples[name].append(float(elapsed) * 1000)
             current_us = statistics.median(samples[current_name])
             reference_us = statistics.median(samples[reference_name])
-            if mode == "stages":
-                print(f"[speedup] 2-stage vs 3-stage: {reference_us / current_us:.4f}x")
+            if mode in ("stages", "balance-nz-pv"):
+                print(f"[speedup] {current_name} vs {reference_name}: {reference_us / current_us:.4f}x")
             print(f"[paired] q{q_len}-k{kv_len}: {current_name} {current_us:.3f} us | "
                   f"{reference_name} {reference_us:.3f} us | "
                   f"{current_name} / {reference_name} {current_us / reference_us:.4f}x")

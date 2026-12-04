@@ -183,6 +183,19 @@ def balance_only_source(baseline):
     )
 
 
+def balance_nz_pv_source(source):
+    """Preserve the original NZ write and move V to L1 without transposing it."""
+    for old, new in (
+        ("V_shared = T.alloc_l1((D, BC), dtype)", "V_shared = T.alloc_l1((BC, D), dtype)"),
+        ("pv_b_l0 = T.alloc_l0b((D, BC), dtype)", "pv_b_l0 = T.alloc_l0b((BC, D), dtype)"),
+        ("V_shared[0:D, 0:BC], transpose=True)", "V_shared[0:BC, 0:D])"),
+        ("T.copy(V_shared[0:D, 0:BC], pv_b_l0)", "T.copy(V_shared[0:BC, 0:D], pv_b_l0)"),
+        ("pv_acc_l0c, transpose_B=True, clear_accum=True", "pv_acc_l0c, transpose_B=False, clear_accum=True"),
+    ):
+        source = replace(source, old, new, count=2)
+    return source
+
+
 def reference_kernel(name, directory, q_len, kv_len, cores, base):
     if name in ("baseline", "score-layout"):
         source = base
@@ -205,8 +218,11 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
 
     launcher = (ROOT / "example_mha.py").read_text(encoding="utf-8")
     source = (ROOT / "core.py").read_text(encoding="utf-8")
-    if name == "balance-only":
+    balanced_baseline = name in ("balance-only", "balance-nz-pv")
+    if balanced_baseline:
         source = balance_only_source(base)
+        if name == "balance-nz-pv":
+            source = balance_nz_pv_source(source)
         launcher = replace(launcher, "launch_cores = cores if split or q_tiles >= cores else None",
                            "launch_cores = cores if split else None")
     elif name == "balanced":
@@ -225,10 +241,10 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
     else:
         source = variant_source(name, source)
 
-    core = load_module(directory, "ablation_core", source)
+    core = load_module(directory, "ablation_core_" + name.replace("-", "_"), source)
     with patch.dict(sys.modules, {"core": core}):
-        example = load_module(directory, "ablation_example", launcher)
-    return example.compile_mha(q_len, kv_len, num_stages=3 if name == "balance-only" else 2)
+        example = load_module(directory, "ablation_example_" + name.replace("-", "_"), launcher)
+    return example.compile_mha(q_len, kv_len, num_stages=3 if balanced_baseline else 2)
 
 
 def bench_us(run):
