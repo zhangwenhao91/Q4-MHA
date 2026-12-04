@@ -44,6 +44,7 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         "balance-two-buffers": "balance-two-stages",
         "balance-q-resident": "balance-two-stages",
         "balance-score-layout": "balance-two-stages",
+        "balance-kqt": "balance-only",
     }
     if mode not in ("q4", "pr1", "compare", "stages", "balance-only", *balance_controls):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")
@@ -96,7 +97,7 @@ def build_optimized_kernel(cfg, q_len, kv_len):
                 error = (current_output - reference_output).abs().max().item()
                 relative = error / max(reference_output.abs().max().item(), 1e-30)
                 assert relative < 0.05, f"{mode} control disagreement: rel={relative}"
-                print(f"[accuracy] q{q_len}-k{kv_len}: vs balance-only rel={relative:.6g}")
+                print(f"[accuracy] q{q_len}-k{kv_len}: vs {reference_name} rel={relative:.6g}")
             rounds = max(1, int(os.environ["PERF_ROUNDS"]))
             for index in range(rounds):
                 for name, run in candidates[::1 if index % 2 == 0 else -1]:
