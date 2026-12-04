@@ -218,7 +218,7 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
 
     launcher = (ROOT / "example_mha.py").read_text(encoding="utf-8")
     source = (ROOT / "core.py").read_text(encoding="utf-8")
-    balanced_baseline = name in ("balance-only", "balance-nz-pv", "balance-two-stages", "balance-two-buffers")
+    balanced_baseline = name in ("balance-only", "balance-nz-pv", "balance-two-stages", "balance-two-buffers", "balance-q-resident")
     if balanced_baseline:
         source = balance_only_source(base)
         if name == "balance-nz-pv":
@@ -226,6 +226,17 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
         elif name == "balance-two-buffers":
             for buffer in ("K_shared", "V_shared", "S_ub"):
                 source = replace(source, f"{buffer}: 3,", f"{buffer}: 2,", count=2)
+        elif name == "balance-q-resident":
+            q_copy = "T.copy(Q_shared[0:BR, 0:D], qk_a_l0)"
+            source = replace(
+                source,
+                f"\n        {q_copy}\n        T.copy(K_shared",
+                "\n        T.copy(K_shared",
+            )
+            q_load = "T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])"
+            for indent in (" " * 20, " " * 16):
+                load = f"\n{indent}{q_load}\n"
+                source = replace(source, load, load + f"{indent}{q_copy}\n")
         launcher = replace(launcher, "launch_cores = cores if split or q_tiles >= cores else None",
                            "launch_cores = cores if split else None")
     elif name == "balanced":
