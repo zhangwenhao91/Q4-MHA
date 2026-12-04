@@ -129,6 +129,41 @@ def variant_source(name, source):
     raise ValueError(name)
 
 
+def balance_only_source(source, baseline):
+    """Use the original math and buffering inside the current partition loop."""
+    start = source.index("    @T.macro\n    def accumulate_output(")
+    end = source.index("    @T.macro\n    def init_m_l(", start)
+    legacy_start = baseline.index("    @T.macro\n    def qk(")
+    legacy_end = baseline.index("    @T.macro\n    def kv_manual(", legacy_start)
+    source = source[:start] + baseline[legacy_start:legacy_end] + source[end:]
+    for old, new in (
+        ("V_shared = T.alloc_l1((BC, D), dtype)", "V_shared = T.alloc_l1((D, BC), dtype)"),
+        ("P_shared = T.alloc_l1((BC, BR), dtype)", "P_shared = T.alloc_l1((BR, BC), dtype)"),
+        ("qk_a_l0 = T.alloc_l0a((BC, D), dtype)", "qk_a_l0 = T.alloc_l0a((BR, D), dtype)"),
+        ("qk_b_l0 = T.alloc_l0b((BR, D), dtype)", "qk_b_l0 = T.alloc_l0b((BC, D), dtype)"),
+        ("pv_a_l0 = T.alloc_l0a((BC, BR), dtype)", "pv_a_l0 = T.alloc_l0a((BR, BC), dtype)"),
+        ("pv_b_l0 = T.alloc_l0b((BC, D), dtype)", "pv_b_l0 = T.alloc_l0b((D, BC), dtype)"),
+        ("qk_acc_l0c = T.alloc_l0c((BC, BR), accum_dtype)", "qk_acc_l0c = T.alloc_l0c((BR, BC), accum_dtype)"),
+        ("S_ub = T.alloc_shared((BC, ROWS), accum_dtype)", "S_ub = T.alloc_shared((ROWS, BC), accum_dtype)"),
+        ("P_nz_ub = T.alloc_shared((BC + 1, ROWS), dtype)", "P_nz_ub = T.alloc_shared((ROWS + 1, BC), dtype)"),
+        ("\n            if split_kv or return_lse:",
+         "\n            old_m_ub = T.alloc_shared((ROWS,), accum_dtype)\n"
+         "            row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)\n"
+         "            if split_kv or return_lse:"),
+        ("                    T.copy(Q_shared, qk_b_l0)\n", ""),
+        ("                        kv_query_lanes(", "                        kv_auto("),
+        ("                            V,\n                            K_shared,",
+         "                            V,\n                            Q_shared,\n                            K_shared,"),
+        ("                            alpha_ub,\n                        )",
+         "                            alpha_ub,\n                            old_m_ub,\n"
+         "                            row_sum_ub,\n                        )"),
+    ):
+        source = replace(source, old, new)
+    for buffer in ("K_shared", "V_shared", "S_ub"):
+        source = replace(source, f"{buffer}: 2,", f"{buffer}: 3,")
+    return source
+
+
 def reference_kernel(name, directory, q_len, kv_len, cores, base):
     if name in ("baseline", "score-layout"):
         source = base
@@ -151,7 +186,9 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
 
     launcher = (ROOT / "example_mha.py").read_text(encoding="utf-8")
     source = (ROOT / "core.py").read_text(encoding="utf-8")
-    if name == "balanced":
+    if name == "balance-only":
+        source = balance_only_source(source, base)
+    elif name == "balanced":
         launcher = replace(launcher, "launch_cores = cores if split or q_tiles >= cores else None", "launch_cores = None")
         launcher = replace(launcher, "split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)", "split = False")
     elif name == "direct-dispatch":
@@ -170,7 +207,7 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
     core = load_module(directory, "ablation_core", source)
     with patch.dict(sys.modules, {"core": core}):
         example = load_module(directory, "ablation_example", launcher)
-    return example.compile_mha(q_len, kv_len)
+    return example.compile_mha(q_len, kv_len, num_stages=3 if name == "balance-only" else 2)
 
 
 def bench_us(run):

@@ -38,13 +38,21 @@ import test_mha
 
 def build_optimized_kernel(cfg, q_len, kv_len):
     mode = os.getenv("MHA_IMPL", "q4")
-    if mode not in ("q4", "pr1", "compare", "stages"):
+    if mode not in ("q4", "pr1", "compare", "stages", "balance-only"):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")
     dynamic = cfg.get("dynamic")
     lengths = (None, None) if dynamic else (q_len, kv_len)
     num_blocks = cfg.get("num_blocks")
     if mode == "q4":
         return compile_mha(*lengths, num_blocks=num_blocks)
+
+    if mode == "balance-only":
+        from bench_ablation import baseline_source, reference_kernel
+
+        directory = Path("balance-only-source")
+        directory.mkdir(exist_ok=True)
+        baseline = baseline_source(directory)
+        return reference_kernel("balance-only", directory, *lengths, None, baseline)
 
     if mode == "stages":
         reference = compile_mha(*lengths, num_blocks=num_blocks, num_stages=3)
