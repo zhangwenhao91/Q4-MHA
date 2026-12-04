@@ -30,9 +30,11 @@ CASES = {
     "compact-nz": (7168, 7168),
     "unit-flags": (7168, 7168),
     "two-stages": (7168, 7168),
+    "buffer-versions": (7168, 7168),
     "balanced": (4096, 4096),
     "direct-dispatch": (7168, 7168),
     "fixed-slots": (32768, 32768),
+    "two-owner-merge": (32768, 32768),
 }
 
 
@@ -95,6 +97,10 @@ def variant_source(name, source):
                        "S.vmax(maximum01, maximum23, mask)")
     if name == "unit-flags":
         return change(", unit_flag_ctrl=3", "", 4)
+    if name == "buffer-versions":
+        for buffer in ("K_shared", "V_shared", "S_ub"):
+            source = replace(source, f"{buffer}: 2,", f"{buffer}: 3,")
+        return source
     if name == "fixed-slots":
         source = change("    if split_kv:\n        PARTIAL_SLOTS = T.ceildiv(T.ceildiv(TOTAL_TASKS, NUM_BLOCKS), NUM_KV_BLOCKS) + 1\n", "")
         return replace(source, "                tile_count = PARTIAL_SLOTS",
@@ -150,6 +156,22 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
         launcher = replace(launcher, "split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)", "split = False")
     elif name == "direct-dispatch":
         launcher = replace(launcher, "split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)", "split = True")
+    elif name == "two-owner-merge":
+        launcher = replace(
+            launcher,
+            "            if first != last:\n                step = start + tile",
+            "            T.copy(LSE[start : start + rows], merged_lse)\n"
+            "            for offset in T.serial(last - first):\n"
+            "                step = start + (offset + 1) * tile",
+        )
+        launcher = replace(launcher, "                T.copy(LSE[start : start + rows], merged_lse)\n", "")
+        launcher = replace(
+            launcher,
+            "                    S.vsts(part_lse[0], S.vdiv(wb, S.vadd(wa, wb, mask), mask), mask)",
+            "                    total = S.vadd(wa, wb, mask)\n"
+            "                    S.vsts(merged_lse[0], S.vadd(common, S.vln(total, mask), mask), mask)\n"
+            "                    S.vsts(part_lse[0], S.vdiv(wb, total, mask), mask)",
+        )
     else:
         source = variant_source(name, source)
 
