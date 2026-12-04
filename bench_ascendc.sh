@@ -43,6 +43,7 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         "balance-two-stages": "balance-only",
         "balance-two-buffers": "balance-two-stages",
         "balance-q-resident": "balance-two-stages",
+        "balance-score-layout": "balance-two-stages",
     }
     if mode not in ("q4", "pr1", "compare", "stages", "balance-only", *balance_controls):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")

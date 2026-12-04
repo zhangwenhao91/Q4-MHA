@@ -196,6 +196,42 @@ def balance_nz_pv_source(source):
     return source
 
 
+def balance_score_layout_source(source, optimized):
+    """Use the transposed math path with the baseline launch and buffering."""
+    start = optimized.index("    @T.macro\n    def kv_query_lanes(")
+    end = optimized.index("    @T.macro\n    def init_m_l(", start)
+    query_path = replace(optimized[start:end], ", unit_flag_ctrl=3", "", count=4)
+    query_path = replace(query_path, "        kv,\n", "        kv,\n        Q_shared,\n")
+    query_path = replace(query_path, "        T.copy(K_shared, k_l0a)\n",
+                         "        T.copy(K_shared, k_l0a)\n        T.copy(Q_shared, q_l0b)\n")
+
+    start = source.index("    @T.macro\n    def kv_auto(")
+    body = source.index("        qk(kv,", start)
+    end = source.index("    @T.macro\n    def kv_manual(", body)
+    source = (
+        source[:start] + query_path + source[start:body]
+        + "        kv_query_lanes(\n"
+        "            kv, Q_shared, K, V, K_shared, V_shared, P_shared,\n"
+        "            qk_a_l0, qk_b_l0, pv_a_l0, pv_b_l0, qk_acc_l0c, pv_acc_l0c,\n"
+        "            S_ub, P_nz_ub, O_tmp_ub, O_ub, m_ub, l_ub, alpha_ub,\n"
+        "        )\n\n"
+        + source[end:]
+    )
+    for old, new in (
+        ("V_shared = T.alloc_l1((D, BC), dtype)", "V_shared = T.alloc_l1((BC, D), dtype)"),
+        ("P_shared = T.alloc_l1((BR, BC), dtype)", "P_shared = T.alloc_l1((BC, BR), dtype)"),
+        ("qk_a_l0 = T.alloc_l0a((BR, D), dtype)", "qk_a_l0 = T.alloc_l0a((BC, D), dtype)"),
+        ("qk_b_l0 = T.alloc_l0b((BC, D), dtype)", "qk_b_l0 = T.alloc_l0b((BR, D), dtype)"),
+        ("pv_a_l0 = T.alloc_l0a((BR, BC), dtype)", "pv_a_l0 = T.alloc_l0a((BC, BR), dtype)"),
+        ("pv_b_l0 = T.alloc_l0b((D, BC), dtype)", "pv_b_l0 = T.alloc_l0b((BC, D), dtype)"),
+        ("qk_acc_l0c = T.alloc_l0c((BR, BC), accum_dtype)", "qk_acc_l0c = T.alloc_l0c((BC, BR), accum_dtype)"),
+        ("S_ub = T.alloc_shared((ROWS, BC), accum_dtype)", "S_ub = T.alloc_shared((BC, ROWS), accum_dtype)"),
+        ("P_nz_ub = T.alloc_shared((ROWS + 1, BC), dtype)", "P_nz_ub = T.alloc_shared((BC + 1, ROWS), dtype)"),
+    ):
+        source = replace(source, old, new, count=2)
+    return source
+
+
 def reference_kernel(name, directory, q_len, kv_len, cores, base):
     if name in ("baseline", "score-layout"):
         source = base
@@ -218,11 +254,17 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
 
     launcher = (ROOT / "example_mha.py").read_text(encoding="utf-8")
     source = (ROOT / "core.py").read_text(encoding="utf-8")
-    balanced_baseline = name in ("balance-only", "balance-nz-pv", "balance-two-stages", "balance-two-buffers", "balance-q-resident")
+    balanced_baseline = name in (
+        "balance-only", "balance-nz-pv", "balance-two-stages", "balance-two-buffers",
+        "balance-q-resident", "balance-score-layout",
+    )
     if balanced_baseline:
+        optimized = source
         source = balance_only_source(base)
         if name == "balance-nz-pv":
             source = balance_nz_pv_source(source)
+        elif name == "balance-score-layout":
+            source = balance_score_layout_source(source, optimized)
         elif name == "balance-two-buffers":
             for buffer in ("K_shared", "V_shared", "S_ub"):
                 source = replace(source, f"{buffer}: 3,", f"{buffer}: 2,", count=2)
