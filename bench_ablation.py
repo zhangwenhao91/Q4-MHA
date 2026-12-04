@@ -218,11 +218,14 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
 
     launcher = (ROOT / "example_mha.py").read_text(encoding="utf-8")
     source = (ROOT / "core.py").read_text(encoding="utf-8")
-    balanced_baseline = name in ("balance-only", "balance-nz-pv", "balance-two-stages")
+    balanced_baseline = name in ("balance-only", "balance-nz-pv", "balance-two-stages", "balance-two-buffers")
     if balanced_baseline:
         source = balance_only_source(base)
         if name == "balance-nz-pv":
             source = balance_nz_pv_source(source)
+        elif name == "balance-two-buffers":
+            for buffer in ("K_shared", "V_shared", "S_ub"):
+                source = replace(source, f"{buffer}: 3,", f"{buffer}: 2,", count=2)
         launcher = replace(launcher, "launch_cores = cores if split or q_tiles >= cores else None",
                            "launch_cores = cores if split else None")
     elif name == "balanced":
