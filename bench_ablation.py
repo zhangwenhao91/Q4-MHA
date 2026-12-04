@@ -129,39 +129,58 @@ def variant_source(name, source):
     raise ValueError(name)
 
 
-def balance_only_source(source, baseline):
-    """Use the original math and buffering inside the current partition loop."""
-    start = source.index("    @T.macro\n    def accumulate_output(")
-    end = source.index("    @T.macro\n    def init_m_l(", start)
-    legacy_start = baseline.index("    @T.macro\n    def qk(")
-    legacy_end = baseline.index("    @T.macro\n    def kv_manual(", legacy_start)
-    source = source[:start] + baseline[legacy_start:legacy_end] + source[end:]
-    for old, new in (
-        ("V_shared = T.alloc_l1((BC, D), dtype)", "V_shared = T.alloc_l1((D, BC), dtype)"),
-        ("P_shared = T.alloc_l1((BC, BR), dtype)", "P_shared = T.alloc_l1((BR, BC), dtype)"),
-        ("qk_a_l0 = T.alloc_l0a((BC, D), dtype)", "qk_a_l0 = T.alloc_l0a((BR, D), dtype)"),
-        ("qk_b_l0 = T.alloc_l0b((BR, D), dtype)", "qk_b_l0 = T.alloc_l0b((BC, D), dtype)"),
-        ("pv_a_l0 = T.alloc_l0a((BC, BR), dtype)", "pv_a_l0 = T.alloc_l0a((BR, BC), dtype)"),
-        ("pv_b_l0 = T.alloc_l0b((BC, D), dtype)", "pv_b_l0 = T.alloc_l0b((D, BC), dtype)"),
-        ("qk_acc_l0c = T.alloc_l0c((BC, BR), accum_dtype)", "qk_acc_l0c = T.alloc_l0c((BR, BC), accum_dtype)"),
-        ("S_ub = T.alloc_shared((BC, ROWS), accum_dtype)", "S_ub = T.alloc_shared((ROWS, BC), accum_dtype)"),
-        ("P_nz_ub = T.alloc_shared((BC + 1, ROWS), dtype)", "P_nz_ub = T.alloc_shared((ROWS + 1, BC), dtype)"),
-        ("\n            if split_kv or return_lse:",
-         "\n            old_m_ub = T.alloc_shared((ROWS,), accum_dtype)\n"
-         "            row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)\n"
-         "            if split_kv or return_lse:"),
-        ("                    T.copy(Q_shared, qk_b_l0)\n", ""),
-        ("                        kv_query_lanes(", "                        kv_auto("),
-        ("                            V,\n                            K_shared,",
-         "                            V,\n                            Q_shared,\n                            K_shared,"),
-        ("                            alpha_ub,\n                        )",
-         "                            alpha_ub,\n                            old_m_ub,\n"
-         "                            row_sum_ub,\n                        )"),
-    ):
-        source = replace(source, old, new)
-    for buffer in ("K_shared", "V_shared", "S_ub"):
-        source = replace(source, f"{buffer}: 2,", f"{buffer}: 3,")
-    return source
+def balance_only_source(baseline):
+    """Add balanced ownership to the original forward-with-LSE kernel."""
+    source = replace(baseline, "    return_lse=False,\n", "    return_lse=False,\n    split_kv=False,\n")
+    source = replace(source, '        assert isinstance(q_len, int), "Explicit num_blocks requires a static q_len."\n', "")
+    source = replace(
+        source,
+        '        assert NUM_M_TILES % NUM_BLOCKS == 0, "M tiles must divide evenly across cores."',
+        '        if not split_kv:\n'
+        '            assert isinstance(q_len, int), "Explicit num_blocks requires a static q_len."\n'
+        '            assert NUM_M_TILES % NUM_BLOCKS == 0, "M tiles must divide evenly across cores."',
+    )
+    source = replace(source, "    if not return_lse:", "    if not return_lse and not split_kv:")
+    start = source.index("    @T.prim_func\n    def main_with_lse(")
+    body = source[start:]
+    body = replace(body, "T.Buffer((q_len, D), out_dtype)", "T.Buffer((output_rows, D), out_dtype)")
+    body = replace(body, "T.Buffer((q_len,), accum_dtype)", "T.Buffer((output_rows,), accum_dtype)")
+    body = replace(
+        body,
+        "            for local_mt in T.serial(M_TILES_PER_BLOCK):\n"
+        "                mt = bx * M_TILES_PER_BLOCK + local_mt",
+        "            if split_kv:\n"
+        "                flat_begin = bx * total_tasks // NUM_BLOCKS\n"
+        "                flat_end = (bx + 1) * total_tasks // NUM_BLOCKS\n"
+        "                first_tile = flat_begin // NUM_KV_BLOCKS\n"
+        "                tile_count = T.ceildiv(flat_end, NUM_KV_BLOCKS) - first_tile\n"
+        "            else:\n"
+        "                first_tile = bx * M_TILES_PER_BLOCK\n"
+        "                tile_count = M_TILES_PER_BLOCK\n"
+        "\n"
+        "            for local_mt in T.serial(tile_count):\n"
+        "                mt = first_tile + local_mt\n"
+        "                if split_kv:\n"
+        "                    kv_begin = T.max(flat_begin - mt * NUM_KV_BLOCKS, 0)\n"
+        "                    kv_end = T.min(flat_end - mt * NUM_KV_BLOCKS, NUM_KV_BLOCKS)\n"
+        "                else:\n"
+        "                    kv_begin = 0\n"
+        "                    kv_end = NUM_KV_BLOCKS",
+    )
+    body = replace(body, "                    NUM_KV_BLOCKS,", "                    kv_end - kv_begin,")
+    body = replace(body, "                        kv,\n", "                        kv_begin + kv,\n")
+    body = replace(
+        body, "                store_lse(mt,",
+        "                out_tile = mt + bx if split_kv else mt\n                store_lse(out_tile,",
+    )
+    body = replace(body, "finalize_cast(mt,", "finalize_cast(out_tile,")
+    body = replace(body, "finalize_fp32(mt,", "finalize_fp32(out_tile,")
+    return (
+        source[:start]
+        + "    total_tasks = NUM_M_TILES * NUM_KV_BLOCKS\n"
+        + "    output_rows = (NUM_M_TILES + NUM_BLOCKS - 1) * BR if split_kv else q_len\n\n"
+        + body
+    )
 
 
 def reference_kernel(name, directory, q_len, kv_len, cores, base):
@@ -187,7 +206,9 @@ def reference_kernel(name, directory, q_len, kv_len, cores, base):
     launcher = (ROOT / "example_mha.py").read_text(encoding="utf-8")
     source = (ROOT / "core.py").read_text(encoding="utf-8")
     if name == "balance-only":
-        source = balance_only_source(source, base)
+        source = balance_only_source(base)
+        launcher = replace(launcher, "launch_cores = cores if split or q_tiles >= cores else None",
+                           "launch_cores = cores if split else None")
     elif name == "balanced":
         launcher = replace(launcher, "launch_cores = cores if split or q_tiles >= cores else None", "launch_cores = None")
         launcher = replace(launcher, "split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)", "split = False")
