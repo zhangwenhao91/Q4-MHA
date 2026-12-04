@@ -23,7 +23,6 @@ def mha(D_val=128, SEQ_LEN=4096):
         head_dim=D_val,
         out_dtype="float32",
         tiling=FwdTiling(num_stages=2),
-        transpose_scores=True,
     )
 
 
@@ -97,7 +96,6 @@ def compile_mha(q_len=None, kv_len=None, *, num_blocks=None, num_stages=2):
             out_dtype="float32",
             num_blocks=cores,
             tiling=FwdTiling(num_stages=num_stages),
-            transpose_scores=True,
             split_kv=split,
         )
         forward = tilelang.compile(program, out_idx=None if split else -1, pass_configs=pass_configs)
