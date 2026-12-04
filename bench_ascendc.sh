@@ -20,6 +20,7 @@ if [[ "${MHA_IMPL:-q4}" == pr1 || "${MHA_IMPL:-q4}" == compare ]]; then
 fi
 
 case "${MHA_IMPL:-q4}" in
+    original) fork_revision=49a51226eb4068d5c0bf205cee886d2a7dcf0b05 ;;
     fork-balance-only) fork_revision=425840bb08a5bb37bc429862ec1835ce7c364c9e ;;
     fork-balance-kqt) fork_revision=e6043b56143d7f838636c1144bb3f8018976ff12 ;;
 esac
@@ -56,6 +57,23 @@ def fork_launcher():
 
     directory = Path("fork-mha")
     core = load_module(directory, "fork_mha_core", (directory / "core.py").read_text(encoding="utf-8"))
+    if os.getenv("MHA_IMPL") == "original":
+        import tilelang
+        import tilelang.ascend.language as T
+
+        def compile_original(q_len, kv_len, *, num_blocks=None):
+            q_dim = T.dynamic("q_len") if q_len is None else q_len
+            kv_dim = T.dynamic("kv_len") if kv_len is None else kv_len
+            program = core.flash_attention_fwd(
+                q_dim, kv_dim, out_dtype="float32", num_blocks=num_blocks,
+            )
+            return tilelang.compile(
+                program, out_idx=-1,
+                pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True},
+            )
+
+        return compile_original
+
     with patch.dict(sys.modules, {"core": core}):
         example = load_module(directory, "fork_mha_example", (directory / "example_mha.py").read_text(encoding="utf-8"))
     return example.compile_mha
@@ -63,7 +81,7 @@ def fork_launcher():
 
 def build_optimized_kernel(cfg, q_len, kv_len):
     mode = os.getenv("MHA_IMPL", "q4")
-    if mode in ("fork-balance-only", "fork-balance-kqt"):
+    if mode in ("original", "fork-balance-only", "fork-balance-kqt"):
         lengths = (None, None) if cfg.get("dynamic") else (q_len, kv_len)
         return fork_launcher()(*lengths, num_blocks=cfg.get("num_blocks"))
 
