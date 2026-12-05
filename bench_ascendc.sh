@@ -29,6 +29,9 @@ case "${MHA_IMPL:-q4}" in
     fork-kqt-two-buffers) fork_revision=5c34c17cfbe4943a5d410eae05b078a729f033fe ;;
     fork-kqt-2s2b) fork_revision=6f4093881b9e3fcd6f23293333dcf71fb8945af3 ;;
     fork-kqt-unit-flags) fork_revision=dfbac8d952964cf9790d65f58286960ccbb6fb9f ;;
+    fork-kqt-static-direct) fork_revision=6c650018d687fd154cc062fd7748629ade7b5036 ;;
+    fork-kqt-short-kv) fork_revision=dc252a40ec0bbb5aa215db004da3c60ab1e65170 ;;
+    fork-kqt-fixed-slots) fork_revision=36e3fbca5aa115fd1448a78874447d6807dfc8b3 ;;
     meniscate)
         fork_url=https://github.com/Meniscate/tilelang.git
         fork_revision=691e8e0f6a2d177abe48d34bf75b5119b09b63cc
@@ -42,7 +45,8 @@ if [[ -n "${fork_revision:-}" ]]; then
         git -C "$fork_dir" show "FETCH_HEAD:examples/ascend/flash_attention/$file" > "$fork_dir/$file"
     done
     printf "MHA implementation: %s (%s)\n" "$MHA_IMPL" "$fork_revision"
-    if [[ "$MHA_IMPL" == fork-kqt-q-resident || "$MHA_IMPL" == fork-kqt-two-buffers || "$MHA_IMPL" == fork-kqt-2s2b || "$MHA_IMPL" == fork-kqt-unit-flags ]]; then
+    case "$MHA_IMPL" in
+    fork-kqt-q-resident|fork-kqt-two-buffers|fork-kqt-2s2b|fork-kqt-unit-flags|fork-kqt-static-direct|fork-kqt-short-kv|fork-kqt-fixed-slots)
         control_dir="$scratch/fork-mha-control"
         control_revision=e6043b56143d7f838636c1144bb3f8018976ff12
         mkdir -p "$control_dir"
@@ -51,7 +55,8 @@ if [[ -n "${fork_revision:-}" ]]; then
             git -C "$fork_dir" show "FETCH_HEAD:examples/ascend/flash_attention/$file" > "$control_dir/$file"
         done
         printf 'MHA control: %s\n' "$control_revision"
-    fi
+        ;;
+    esac
 fi
 
 cd "$scratch"
@@ -114,7 +119,15 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         "balance-score-layout": "balance-two-stages",
         "balance-kqt": "balance-only",
     }
-    fork_controls = {"fork-kqt-q-resident": "KQt Q-resident", "fork-kqt-two-buffers": "KQt 2-buffer", "fork-kqt-2s2b": "KQt 2-stage 2-buffer", "fork-kqt-unit-flags": "KQt unit flags"}
+    fork_controls = {
+        "fork-kqt-q-resident": "KQt Q-resident",
+        "fork-kqt-two-buffers": "KQt 2-buffer",
+        "fork-kqt-2s2b": "KQt 2-stage 2-buffer",
+        "fork-kqt-unit-flags": "KQt unit flags",
+        "fork-kqt-static-direct": "KQt static direct",
+        "fork-kqt-short-kv": "KQt short KV direct",
+        "fork-kqt-fixed-slots": "KQt fixed slots",
+    }
     fork_pair = mode == "fork-kqt-two-stages" or mode in fork_controls
     if not fork_pair and mode not in ("q4", "pr1", "compare", "stages", "balance-only", *balance_controls):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")
@@ -249,6 +262,19 @@ class RequireMeasurements:
 
 
 test_mha.build_mha_kernel = build_optimized_kernel
+if os.getenv("MHA_IMPL") == "fork-kqt-short-kv":
+    # Add only the shapes that can expose the short-KV dispatch policy.
+    from bench_ablation import replace
+
+    test_file = Path("mha/test_mha_baseline.py")
+    marker = '@pytest.mark.parametrize("cfg", BASELINE_CASES'
+    extra = (
+        "BASELINE_CASES.extend([dict(q_len=4097, kv_len=128, dynamic=True), "
+        "dict(q_len=4097, kv_len=256, dynamic=True)])\n\n"
+    )
+    source = test_file.read_text(encoding="utf-8")
+    test_file.write_text(replace(source, marker, extra + marker), encoding="utf-8")
+
 plugins = [RequireMeasurements()]
 profile = os.getenv("PROFILE_STAGES") == "1"
 source_dir = os.getenv("KERNEL_SOURCE_DIR")
