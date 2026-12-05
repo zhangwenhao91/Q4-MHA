@@ -32,7 +32,7 @@ case "${MHA_IMPL:-q4}" in
     fork-kqt-static-direct) fork_revision=6c650018d687fd154cc062fd7748629ade7b5036 ;;
     fork-kqt-short-kv) fork_revision=dc252a40ec0bbb5aa215db004da3c60ab1e65170 ;;
     fork-kqt-fixed-slots) fork_revision=36e3fbca5aa115fd1448a78874447d6807dfc8b3 ;;
-    meniscate)
+    meniscate|meniscate-no-q-resident|meniscate-three-stages-buffers|meniscate-no-static-direct)
         fork_url=https://github.com/Meniscate/tilelang.git
         fork_revision=691e8e0f6a2d177abe48d34bf75b5119b09b63cc
         ;;
@@ -77,12 +77,16 @@ import test_mha
 
 
 @lru_cache(maxsize=2)
-def fork_launcher(folder="fork-mha"):
-    from bench_ablation import load_module
+def fork_launcher(folder="fork-mha", ablation=None):
+    from bench_ablation import load_module, meniscate_ablation_sources
 
     directory = Path(folder)
-    module_name = folder.replace("-", "_")
-    core = load_module(directory, module_name + "_core", (directory / "core.py").read_text(encoding="utf-8"))
+    module_name = (ablation or folder).replace("-", "_")
+    core_source = (directory / "core.py").read_text(encoding="utf-8")
+    example_source = (directory / "example_mha.py").read_text(encoding="utf-8")
+    if ablation:
+        core_source, example_source = meniscate_ablation_sources(ablation, core_source, example_source)
+    core = load_module(directory, module_name + "_core", core_source)
     if os.getenv("MHA_IMPL") == "original":
         import tilelang
         import tilelang.ascend.language as T
@@ -101,7 +105,7 @@ def fork_launcher(folder="fork-mha"):
         return compile_original
 
     with patch.dict(sys.modules, {"core": core}):
-        example = load_module(directory, module_name + "_example", (directory / "example_mha.py").read_text(encoding="utf-8"))
+        example = load_module(directory, module_name + "_example", example_source)
     return example.compile_mha
 
 
@@ -128,7 +132,10 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         "fork-kqt-short-kv": "KQt short KV direct",
         "fork-kqt-fixed-slots": "KQt fixed slots",
     }
-    fork_pair = mode == "fork-kqt-two-stages" or mode in fork_controls
+    meniscate_ablation = mode in (
+        "meniscate-no-q-resident", "meniscate-three-stages-buffers", "meniscate-no-static-direct",
+    )
+    fork_pair = mode == "fork-kqt-two-stages" or mode in fork_controls or meniscate_ablation
     if not fork_pair and mode not in ("q4", "pr1", "compare", "stages", "balance-only", *balance_controls):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")
     dynamic = cfg.get("dynamic")
@@ -148,6 +155,10 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         current_name, reference_name = mode, balance_controls[mode]
         current = reference_kernel(current_name, directory, *lengths, None, baseline)
         reference = reference_kernel(reference_name, directory, *lengths, None, baseline)
+    elif meniscate_ablation:
+        current = fork_launcher(ablation=mode)(*lengths, num_blocks=num_blocks)
+        reference = fork_launcher()(*lengths, num_blocks=num_blocks)
+        current_name, reference_name = mode, "Meniscate full"
     elif mode in fork_controls:
         current = fork_launcher()(*lengths, num_blocks=num_blocks)
         reference = fork_launcher("fork-mha-control")(*lengths, num_blocks=num_blocks)
@@ -198,6 +209,8 @@ def build_optimized_kernel(cfg, q_len, kv_len):
                         _n_warmup=2, _n_repeat=5, early_stop_baseline=None,
                     )
                     samples[name].append(float(elapsed) * 1000)
+                    if meniscate_ablation:
+                        print(f"[ablation-round] round={index + 1} {name}={samples[name][-1]:.3f} us")
             current_us = statistics.median(samples[current_name])
             reference_us = statistics.median(samples[reference_name])
             if mode == "stages" or fork_pair or mode in balance_controls:

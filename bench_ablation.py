@@ -54,6 +54,30 @@ def load_module(directory, name, source):
     return module
 
 
+def meniscate_ablation_sources(mode, core, example):
+    """Revert one scheduling choice on the pinned Meniscate implementation."""
+    if mode == "meniscate-no-q-resident":
+        core = replace(
+            core,
+            "        T.copy(K_shared, k_l0a)\n",
+            "        T.copy(K_shared, k_l0a)\n        T.copy(Q_shared, q_l0b)\n",
+        )
+        core = replace(core, "                    if query_lanes:\n                        T.copy(Q_shared, qk_b_l0)\n\n", "")
+    elif mode == "meniscate-three-stages-buffers":
+        core = replace(core, "    kv_versions = 2 if query_lanes else 3", "    kv_versions = 3")
+        example = replace(example, "tiling=FwdTiling(num_stages=2)", "tiling=FwdTiling(num_stages=3)", count=2)
+    elif mode == "meniscate-no-static-direct":
+        example = replace(
+            example,
+            "        even_static_grid = q_len is not None and q_tiles % cores == 0\n"
+            "        launch_cores = cores if split or even_static_grid else None",
+            "        launch_cores = cores if split else None",
+        )
+    else:
+        raise ValueError(mode)
+    return core, example
+
+
 def baseline_source(directory):
     subprocess.run(["git", "init", "-q", str(directory)], check=True)
     subprocess.run(
