@@ -27,6 +27,7 @@ case "${MHA_IMPL:-q4}" in
     fork-kqt-two-stages) fork_revision=e0dfce5c7ba35ba30b14a046a4a7b409756257ad ;;
     fork-kqt-q-resident) fork_revision=e90929f9dfec1ce1461175de93d9263629affe04 ;;
     fork-kqt-two-buffers) fork_revision=5c34c17cfbe4943a5d410eae05b078a729f033fe ;;
+    fork-kqt-2s2b) fork_revision=6f4093881b9e3fcd6f23293333dcf71fb8945af3 ;;
     meniscate)
         fork_url=https://github.com/Meniscate/tilelang.git
         fork_revision=691e8e0f6a2d177abe48d34bf75b5119b09b63cc
@@ -40,7 +41,7 @@ if [[ -n "${fork_revision:-}" ]]; then
         git -C "$fork_dir" show "FETCH_HEAD:examples/ascend/flash_attention/$file" > "$fork_dir/$file"
     done
     printf "MHA implementation: %s (%s)\n" "$MHA_IMPL" "$fork_revision"
-    if [[ "$MHA_IMPL" == fork-kqt-q-resident || "$MHA_IMPL" == fork-kqt-two-buffers ]]; then
+    if [[ "$MHA_IMPL" == fork-kqt-q-resident || "$MHA_IMPL" == fork-kqt-two-buffers || "$MHA_IMPL" == fork-kqt-2s2b ]]; then
         control_dir="$scratch/fork-mha-control"
         control_revision=e6043b56143d7f838636c1144bb3f8018976ff12
         mkdir -p "$control_dir"
@@ -112,7 +113,7 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         "balance-score-layout": "balance-two-stages",
         "balance-kqt": "balance-only",
     }
-    fork_controls = {"fork-kqt-q-resident": "KQt Q-resident", "fork-kqt-two-buffers": "KQt 2-buffer"}
+    fork_controls = {"fork-kqt-q-resident": "KQt Q-resident", "fork-kqt-two-buffers": "KQt 2-buffer", "fork-kqt-2s2b": "KQt 2-stage 2-buffer"}
     fork_pair = mode == "fork-kqt-two-stages" or mode in fork_controls
     if not fork_pair and mode not in ("q4", "pr1", "compare", "stages", "balance-only", *balance_controls):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")
