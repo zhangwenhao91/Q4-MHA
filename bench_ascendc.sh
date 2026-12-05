@@ -26,6 +26,7 @@ case "${MHA_IMPL:-q4}" in
     fork-balance-kqt) fork_revision=e6043b56143d7f838636c1144bb3f8018976ff12 ;;
     fork-kqt-two-stages) fork_revision=e0dfce5c7ba35ba30b14a046a4a7b409756257ad ;;
     fork-kqt-q-resident) fork_revision=e90929f9dfec1ce1461175de93d9263629affe04 ;;
+    fork-kqt-two-buffers) fork_revision=5c34c17cfbe4943a5d410eae05b078a729f033fe ;;
     meniscate)
         fork_url=https://github.com/Meniscate/tilelang.git
         fork_revision=691e8e0f6a2d177abe48d34bf75b5119b09b63cc
@@ -39,7 +40,7 @@ if [[ -n "${fork_revision:-}" ]]; then
         git -C "$fork_dir" show "FETCH_HEAD:examples/ascend/flash_attention/$file" > "$fork_dir/$file"
     done
     printf "MHA implementation: %s (%s)\n" "$MHA_IMPL" "$fork_revision"
-    if [[ "$MHA_IMPL" == fork-kqt-q-resident ]]; then
+    if [[ "$MHA_IMPL" == fork-kqt-q-resident || "$MHA_IMPL" == fork-kqt-two-buffers ]]; then
         control_dir="$scratch/fork-mha-control"
         control_revision=e6043b56143d7f838636c1144bb3f8018976ff12
         mkdir -p "$control_dir"
@@ -111,7 +112,8 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         "balance-score-layout": "balance-two-stages",
         "balance-kqt": "balance-only",
     }
-    fork_pair = mode in ("fork-kqt-two-stages", "fork-kqt-q-resident")
+    fork_controls = {"fork-kqt-q-resident": "KQt Q-resident", "fork-kqt-two-buffers": "KQt 2-buffer"}
+    fork_pair = mode == "fork-kqt-two-stages" or mode in fork_controls
     if not fork_pair and mode not in ("q4", "pr1", "compare", "stages", "balance-only", *balance_controls):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")
     dynamic = cfg.get("dynamic")
@@ -131,10 +133,10 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         current_name, reference_name = mode, balance_controls[mode]
         current = reference_kernel(current_name, directory, *lengths, None, baseline)
         reference = reference_kernel(reference_name, directory, *lengths, None, baseline)
-    elif mode == "fork-kqt-q-resident":
+    elif mode in fork_controls:
         current = fork_launcher()(*lengths, num_blocks=num_blocks)
         reference = fork_launcher("fork-mha-control")(*lengths, num_blocks=num_blocks)
-        current_name, reference_name = "KQt Q-resident", "KQt"
+        current_name, reference_name = fork_controls[mode], "KQt"
     elif mode == "fork-kqt-two-stages":
         launcher = fork_launcher()
         current = launcher(*lengths, num_blocks=num_blocks)
