@@ -32,7 +32,7 @@ case "${MHA_IMPL:-q4}" in
     fork-kqt-static-direct) fork_revision=6c650018d687fd154cc062fd7748629ade7b5036 ;;
     fork-kqt-short-kv) fork_revision=dc252a40ec0bbb5aa215db004da3c60ab1e65170 ;;
     fork-kqt-fixed-slots) fork_revision=36e3fbca5aa115fd1448a78874447d6807dfc8b3 ;;
-    meniscate|meniscate-no-q-resident|meniscate-three-stages-buffers|meniscate-no-static-direct)
+    meniscate|meniscate-no-q-resident|meniscate-three-stages-buffers|meniscate-no-static-direct|meniscate-no-fixed-slots|meniscate-no-unit-flags)
         fork_url=https://github.com/Meniscate/tilelang.git
         fork_revision=691e8e0f6a2d177abe48d34bf75b5119b09b63cc
         ;;
@@ -134,6 +134,7 @@ def build_optimized_kernel(cfg, q_len, kv_len):
     }
     meniscate_ablation = mode in (
         "meniscate-no-q-resident", "meniscate-three-stages-buffers", "meniscate-no-static-direct",
+        "meniscate-no-fixed-slots", "meniscate-no-unit-flags",
     )
     fork_pair = mode == "fork-kqt-two-stages" or mode in fork_controls or meniscate_ablation
     if not fork_pair and mode not in ("q4", "pr1", "compare", "stages", "balance-only", *balance_controls):

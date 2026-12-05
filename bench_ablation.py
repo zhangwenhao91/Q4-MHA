@@ -66,6 +66,21 @@ def meniscate_ablation_sources(mode, core, example):
     elif mode == "meniscate-three-stages-buffers":
         core = replace(core, "    kv_versions = 2 if query_lanes else 3", "    kv_versions = 3")
         example = replace(example, "tiling=FwdTiling(num_stages=2)", "tiling=FwdTiling(num_stages=3)", count=2)
+    elif mode == "meniscate-no-fixed-slots":
+        core = replace(
+            core,
+            "    if split_kv:\n"
+            "        PARTIAL_SLOTS = T.ceildiv(T.ceildiv(TOTAL_TASKS, NUM_BLOCKS), NUM_KV_BLOCKS) + 1\n",
+            "",
+        )
+        core = replace(core, "                tile_count = PARTIAL_SLOTS",
+                       "                tile_count = T.ceildiv(flat_end, NUM_KV_BLOCKS) - first_tile")
+        start = core.index("                if not split_kv or kv_begin < kv_end:\n")
+        end = core.index("\n    if split_kv:\n", start)
+        lines = core[start:end].splitlines(keepends=True)
+        core = core[:start] + "".join(line[4:] if line.strip() else line for line in lines[1:]) + core[end:]
+    elif mode == "meniscate-no-unit-flags":
+        core = replace(core, ", unit_flag_ctrl=3", "", count=4)
     elif mode == "meniscate-no-static-direct":
         example = replace(
             example,
