@@ -7,9 +7,14 @@ ref=896bb5f9502c9b73ee95ab626ae28eba057b6b3d
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 
-git init -q "$scratch"
-git -C "$scratch" fetch --depth=1 https://gitcode.com/leonardzzZ/tilelang-op-tests.git "$ref"
-git -C "$scratch" checkout -q --detach FETCH_HEAD
+if [[ "${MHA_ACCURACY:-0}" != 1 ]]; then
+    git init -q "$scratch"
+    git -C "$scratch" fetch --depth=1 https://gitcode.com/leonardzzZ/tilelang-op-tests.git "$ref"
+    git -C "$scratch" checkout -q --detach FETCH_HEAD
+elif [[ "${MHA_IMPL:-q4}" != meniscate-clean ]]; then
+    echo 'MHA_ACCURACY=1 requires MHA_IMPL=meniscate-clean' >&2
+    exit 2
+fi
 
 if [[ "${MHA_IMPL:-q4}" == pr1 || "${MHA_IMPL:-q4}" == compare ]]; then
     pr1=7bbe1a4137dacf95b2864560a15f3976a6a22328
@@ -20,6 +25,7 @@ if [[ "${MHA_IMPL:-q4}" == pr1 || "${MHA_IMPL:-q4}" == compare ]]; then
 fi
 
 fork_url=https://github.com/zhangwenhao91/tilelang-asc.git
+fork_core=core
 case "${MHA_IMPL:-q4}" in
     original) fork_revision=49a51226eb4068d5c0bf205cee886d2a7dcf0b05 ;;
     fork-balance-only) fork_revision=425840bb08a5bb37bc429862ec1835ce7c364c9e ;;
@@ -32,6 +38,10 @@ case "${MHA_IMPL:-q4}" in
     fork-kqt-static-direct) fork_revision=6c650018d687fd154cc062fd7748629ade7b5036 ;;
     fork-kqt-short-kv) fork_revision=dc252a40ec0bbb5aa215db004da3c60ab1e65170 ;;
     fork-kqt-fixed-slots) fork_revision=36e3fbca5aa115fd1448a78874447d6807dfc8b3 ;;
+    meniscate-clean)
+        fork_revision=e848d86d1d6ff5431d25c2c1d169963a957511d6
+        fork_core=core_mha
+        ;;
     meniscate|meniscate-no-q-resident|meniscate-three-stages-buffers|meniscate-no-static-direct|meniscate-no-fixed-slots|meniscate-no-unit-flags)
         fork_url=https://github.com/Meniscate/tilelang.git
         fork_revision=691e8e0f6a2d177abe48d34bf75b5119b09b63cc
@@ -41,7 +51,7 @@ if [[ -n "${fork_revision:-}" ]]; then
     fork_dir="$scratch/fork-mha"
     git init -q "$fork_dir"
     git -C "$fork_dir" fetch -q --depth=1 "$fork_url" "$fork_revision"
-    for file in core.py example_mha.py; do
+    for file in "$fork_core.py" example_mha.py; do
         git -C "$fork_dir" show "FETCH_HEAD:examples/ascend/flash_attention/$file" > "$fork_dir/$file"
     done
     printf "MHA implementation: %s (%s)\n" "$MHA_IMPL" "$fork_revision"
@@ -68,12 +78,7 @@ from functools import lru_cache, partial
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 sys.path[:0] = [sys.argv[1], str(Path("mha").resolve())]
-
-from example_mha import compile_mha
-import test_mha
 
 
 @lru_cache(maxsize=2)
@@ -82,7 +87,8 @@ def fork_launcher(folder="fork-mha", ablation=None):
 
     directory = Path(folder)
     module_name = (ablation or folder).replace("-", "_")
-    core_source = (directory / "core.py").read_text(encoding="utf-8")
+    core_name = "core_mha" if os.getenv("MHA_IMPL") == "meniscate-clean" else "core"
+    core_source = (directory / f"{core_name}.py").read_text(encoding="utf-8")
     example_source = (directory / "example_mha.py").read_text(encoding="utf-8")
     if ablation:
         core_source, example_source = meniscate_ablation_sources(ablation, core_source, example_source)
@@ -104,14 +110,27 @@ def fork_launcher(folder="fork-mha", ablation=None):
 
         return compile_original
 
-    with patch.dict(sys.modules, {"core": core}):
+    with patch.dict(sys.modules, {core_name: core}):
         example = load_module(directory, module_name + "_example", example_source)
     return example.compile_mha
 
 
+if os.getenv("MHA_ACCURACY") == "1":
+    import check_accuracy
+
+    check_accuracy.compile_mha = fork_launcher()
+    check_accuracy.main()
+    raise SystemExit(0)
+
+import pytest
+
+from example_mha import compile_mha
+import test_mha
+
+
 def build_optimized_kernel(cfg, q_len, kv_len):
     mode = os.getenv("MHA_IMPL", "q4")
-    if mode in ("original", "fork-balance-only", "fork-balance-kqt", "meniscate"):
+    if mode in ("original", "fork-balance-only", "fork-balance-kqt", "meniscate", "meniscate-clean"):
         lengths = (None, None) if cfg.get("dynamic") else (q_len, kv_len)
         return fork_launcher()(*lengths, num_blocks=cfg.get("num_blocks"))
 
