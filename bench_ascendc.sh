@@ -25,6 +25,7 @@ case "${MHA_IMPL:-q4}" in
     fork-balance-only) fork_revision=425840bb08a5bb37bc429862ec1835ce7c364c9e ;;
     fork-balance-kqt) fork_revision=e6043b56143d7f838636c1144bb3f8018976ff12 ;;
     fork-kqt-two-stages) fork_revision=e0dfce5c7ba35ba30b14a046a4a7b409756257ad ;;
+    fork-kqt-q-resident) fork_revision=e90929f9dfec1ce1461175de93d9263629affe04 ;;
     meniscate)
         fork_url=https://github.com/Meniscate/tilelang.git
         fork_revision=691e8e0f6a2d177abe48d34bf75b5119b09b63cc
@@ -38,6 +39,16 @@ if [[ -n "${fork_revision:-}" ]]; then
         git -C "$fork_dir" show "FETCH_HEAD:examples/ascend/flash_attention/$file" > "$fork_dir/$file"
     done
     printf "MHA implementation: %s (%s)\n" "$MHA_IMPL" "$fork_revision"
+    if [[ "$MHA_IMPL" == fork-kqt-q-resident ]]; then
+        control_dir="$scratch/fork-mha-control"
+        control_revision=e6043b56143d7f838636c1144bb3f8018976ff12
+        mkdir -p "$control_dir"
+        git -C "$fork_dir" fetch -q --depth=1 "$fork_url" "$control_revision"
+        for file in core.py example_mha.py; do
+            git -C "$fork_dir" show "FETCH_HEAD:examples/ascend/flash_attention/$file" > "$control_dir/$file"
+        done
+        printf 'MHA control: %s\n' "$control_revision"
+    fi
 fi
 
 cd "$scratch"
@@ -57,12 +68,13 @@ from example_mha import compile_mha
 import test_mha
 
 
-@lru_cache(maxsize=1)
-def fork_launcher():
+@lru_cache(maxsize=2)
+def fork_launcher(folder="fork-mha"):
     from bench_ablation import load_module
 
-    directory = Path("fork-mha")
-    core = load_module(directory, "fork_mha_core", (directory / "core.py").read_text(encoding="utf-8"))
+    directory = Path(folder)
+    module_name = folder.replace("-", "_")
+    core = load_module(directory, module_name + "_core", (directory / "core.py").read_text(encoding="utf-8"))
     if os.getenv("MHA_IMPL") == "original":
         import tilelang
         import tilelang.ascend.language as T
@@ -81,7 +93,7 @@ def fork_launcher():
         return compile_original
 
     with patch.dict(sys.modules, {"core": core}):
-        example = load_module(directory, "fork_mha_example", (directory / "example_mha.py").read_text(encoding="utf-8"))
+        example = load_module(directory, module_name + "_example", (directory / "example_mha.py").read_text(encoding="utf-8"))
     return example.compile_mha
 
 
@@ -99,7 +111,8 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         "balance-score-layout": "balance-two-stages",
         "balance-kqt": "balance-only",
     }
-    if mode not in ("q4", "pr1", "compare", "stages", "fork-kqt-two-stages", "balance-only", *balance_controls):
+    fork_pair = mode in ("fork-kqt-two-stages", "fork-kqt-q-resident")
+    if not fork_pair and mode not in ("q4", "pr1", "compare", "stages", "balance-only", *balance_controls):
         raise ValueError(f"Unknown MHA_IMPL: {mode}")
     dynamic = cfg.get("dynamic")
     lengths = (None, None) if dynamic else (q_len, kv_len)
@@ -118,6 +131,10 @@ def build_optimized_kernel(cfg, q_len, kv_len):
         current_name, reference_name = mode, balance_controls[mode]
         current = reference_kernel(current_name, directory, *lengths, None, baseline)
         reference = reference_kernel(reference_name, directory, *lengths, None, baseline)
+    elif mode == "fork-kqt-q-resident":
+        current = fork_launcher()(*lengths, num_blocks=num_blocks)
+        reference = fork_launcher("fork-mha-control")(*lengths, num_blocks=num_blocks)
+        current_name, reference_name = "KQt Q-resident", "KQt"
     elif mode == "fork-kqt-two-stages":
         launcher = fork_launcher()
         current = launcher(*lengths, num_blocks=num_blocks)
@@ -138,7 +155,7 @@ def build_optimized_kernel(cfg, q_len, kv_len):
     import torch
     from tilelang.profiler import do_bench
 
-    if mode != "fork-kqt-two-stages" and mode not in balance_controls:
+    if not fork_pair and mode not in balance_controls:
         current = compile_mha(*lengths, num_blocks=num_blocks)
     measured = False
 
@@ -150,7 +167,7 @@ def build_optimized_kernel(cfg, q_len, kv_len):
             current_output = candidates[0][1]()
             reference_output = candidates[1][1]()
             torch.npu.synchronize()
-            if mode == "fork-kqt-two-stages" or mode in balance_controls:
+            if fork_pair or mode in balance_controls:
                 torch.testing.assert_close(current_output, reference_output, rtol=0.05, atol=0.05)
                 error = (current_output - reference_output).abs().max().item()
                 relative = error / max(reference_output.abs().max().item(), 1e-30)
@@ -166,7 +183,7 @@ def build_optimized_kernel(cfg, q_len, kv_len):
                     samples[name].append(float(elapsed) * 1000)
             current_us = statistics.median(samples[current_name])
             reference_us = statistics.median(samples[reference_name])
-            if mode in ("stages", "fork-kqt-two-stages") or mode in balance_controls:
+            if mode == "stages" or fork_pair or mode in balance_controls:
                 print(f"[speedup] {current_name} vs {reference_name}: {reference_us / current_us:.4f}x")
             print(f"[paired] q{q_len}-k{kv_len}: {current_name} {current_us:.3f} us | "
                   f"{reference_name} {reference_us:.3f} us | "
