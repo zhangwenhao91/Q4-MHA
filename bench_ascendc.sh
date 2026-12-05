@@ -19,15 +19,20 @@ if [[ "${MHA_IMPL:-q4}" == pr1 || "${MHA_IMPL:-q4}" == compare ]]; then
     printf 'MHA implementation: PR #1 (%s)\n' "$pr1"
 fi
 
+fork_url=https://github.com/zhangwenhao91/tilelang-asc.git
 case "${MHA_IMPL:-q4}" in
     original) fork_revision=49a51226eb4068d5c0bf205cee886d2a7dcf0b05 ;;
     fork-balance-only) fork_revision=425840bb08a5bb37bc429862ec1835ce7c364c9e ;;
     fork-balance-kqt) fork_revision=e6043b56143d7f838636c1144bb3f8018976ff12 ;;
+    meniscate)
+        fork_url=https://github.com/Meniscate/tilelang.git
+        fork_revision=691e8e0f6a2d177abe48d34bf75b5119b09b63cc
+        ;;
 esac
 if [[ -n "${fork_revision:-}" ]]; then
     fork_dir="$scratch/fork-mha"
     git init -q "$fork_dir"
-    git -C "$fork_dir" fetch -q --depth=1 https://github.com/zhangwenhao91/tilelang-asc.git "$fork_revision"
+    git -C "$fork_dir" fetch -q --depth=1 "$fork_url" "$fork_revision"
     for file in core.py example_mha.py; do
         git -C "$fork_dir" show "FETCH_HEAD:examples/ascend/flash_attention/$file" > "$fork_dir/$file"
     done
@@ -81,7 +86,7 @@ def fork_launcher():
 
 def build_optimized_kernel(cfg, q_len, kv_len):
     mode = os.getenv("MHA_IMPL", "q4")
-    if mode in ("original", "fork-balance-only", "fork-balance-kqt"):
+    if mode in ("original", "fork-balance-only", "fork-balance-kqt", "meniscate"):
         lengths = (None, None) if cfg.get("dynamic") else (q_len, kv_len)
         return fork_launcher()(*lengths, num_blocks=cfg.get("num_blocks"))
 
