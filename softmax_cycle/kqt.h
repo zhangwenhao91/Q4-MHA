@@ -1,7 +1,9 @@
-#include <tl_templates/ascend/common.h>
-#include <tl_templates/ascend/debug.h>
-#include <tl_templates/ascend/nd2nz_copy.h>
-#include <tl_templates/ascend/simd_inst.h>
+#include "c_api/asc_simd.h"
+#include "simt_api/asc_bf16.h"
+#include "simt_api/asc_simt.h"
+#include "ascend_fp8.h"
+#include "numeric_limits.h"
+#include "simd_inst.h"
 __simd_vf__ inline void main_kernel_simd_vf_0(__ubuf__ uint8_t* buf_dyn_shmem) {
   vector_bool init_mask = asc_create_mask_b32(PAT_ALL);
   auto zero = simd_inst::vdup<float>(float(0x0p+0f/*0.000000e+00*/), init_mask, MODE_ZEROING);
