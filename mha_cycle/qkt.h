@@ -286,7 +286,7 @@ extern "C" __global__ __mix__(1, 2) void main_kernel(__gm__ bfloat16_t* K, __gm_
     cycles[0] = elapsed;
   }
   if ASC_IS_AIV {
-    cycles[1 + asc_get_sub_block_id()] = elapsed;
+    cycles[(1 + asc_get_sub_block_id()) * 16] = elapsed;
   }
   asc_sync();
 }
