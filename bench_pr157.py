@@ -1,10 +1,16 @@
 """Compare PR #157 DenseMHAFwdOp with ops-transformer flash_attn on Ascend 950."""
 
 import argparse
+import csv
 import json
 import math
+import shutil
 import statistics
+import struct
+from collections import defaultdict
 from importlib import import_module
+from pathlib import Path
+from unittest.mock import patch
 
 
 CASES = (
@@ -15,10 +21,65 @@ CASES = (
 DIM = 128
 
 
+def export_kernel_calls(trace, destination, repeat):
+    """Decode one direct MHA launch per repeat from CANN FFTS AIC records."""
+    names_by_hash = {}
+    for path in trace.rglob("*hash_dic.slice_*"):
+        if path.name.endswith((".done", ".complete")):
+            continue
+        for line in path.read_text(errors="replace").splitlines():
+            key, _, name = line.partition(":")
+            if key.lstrip("-").isdigit():
+                names_by_hash[int(key) & ((1 << 64) - 1)] = name.strip()
+
+    names_by_task = {}
+    for path in trace.rglob("*task_track.slice_*"):
+        if path.name.endswith((".done", ".complete")):
+            continue
+        for record in struct.iter_unpack("<8q", path.read_bytes()):
+            name = names_by_hash.get(record[5] & ((1 << 64) - 1))
+            if name:
+                names_by_task[(record[3] >> 32) & 0xFFFF] = name
+
+    calls = defaultdict(set)
+    for path in trace.rglob("ffts_profile*"):
+        if path.name.endswith((".done", ".complete")):
+            continue
+        for record in struct.iter_unpack("<16q", path.read_bytes()):
+            if not record[1] or record[2] >= 1 << 31:
+                continue
+            task = (record[0] >> 32) & 0xFFFF
+            name = names_by_task.get(task, "<unknown>")
+            if "_tilelang_profiler_cache_flush_kernel" in name:
+                continue
+            start, end = record[14:16]
+            if start <= 0 or end <= start:
+                raise ValueError(f"Invalid AIC timestamps for task {task}")
+            calls[name].add((start, end, task))
+
+    if len(calls) != 1 or "<unknown>" in calls:
+        raise ValueError(f"Expected one named MHA kernel. Counts: {[(k, len(v)) for k, v in calls.items()]}")
+    name, intervals = next(iter(calls.items()))
+    if len(intervals) != repeat or len({task for _, _, task in intervals}) != repeat:
+        raise ValueError(f"Expected {repeat} distinct launches of {name}, got {len(intervals)} AIC intervals")
+    ordered = sorted(intervals)
+    origin = ordered[0][0]
+    durations = []
+    with destination.open("x", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(("sample", "task_id", "start_offset_us", "duration_us", "kernel"))
+        for sample, (start, end, task) in enumerate(ordered, 1):
+            duration = (end - start) / 1000
+            durations.append(duration)
+            writer.writerow((sample, task, (start - origin) / 1000, duration, name))
+    return durations
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--mha-repeat", type=int, default=500)
+    parser.add_argument("--trace-dir", type=Path, help="Save raw traces and per-launch CSV for the 64K case")
     parser.add_argument("--shape", type=int, nargs=2, action="append", metavar=("Q", "KV"))
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--baseline", default="cann_ops_transformer",
@@ -31,6 +92,10 @@ def main():
     shapes = args.shape or CASES
     if any(tuple(shape) not in CASES for shape in shapes):
         parser.error(f"--shape must select a PR manifest case: {CASES}")
+    if args.trace_dir is not None:
+        if [tuple(shape) for shape in shapes] != [(65536, 65536)]:
+            parser.error("--trace-dir requires exactly --shape 65536 65536")
+        args.trace_dir.mkdir(parents=True, exist_ok=False)
 
     import torch
     import torch_npu  # Registers the NPU backend.
@@ -62,6 +127,31 @@ def main():
         value = float(profile.dur_ns) / 1000
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"Invalid profiler duration: {value}")
+        return value
+
+    def trace_tileops(fn, warmup, repeat, round_index):
+        raw_path = args.trace_dir / f"round-{round_index + 1:02d}-raw"
+        csv_path = args.trace_dir / f"round-{round_index + 1:02d}.csv"
+        remove_tree = shutil.rmtree
+
+        def save_profiler_trace(path, *args, **kwargs):
+            directory = Path(path)
+            if directory.name.startswith("tilelang_prof_") and any(directory.rglob("ffts_profile*")):
+                shutil.copytree(directory, raw_path)
+            return remove_tree(path, *args, **kwargs)
+
+        # Preserve the same do_bench session before TileLang deletes its temporary trace.
+        with patch.object(shutil, "rmtree", save_profiler_trace):
+            value = bench_us(fn, warmup, repeat)
+        if not raw_path.is_dir():
+            raise RuntimeError("TileLang did not expose a tilelang_prof_ raw trace during cleanup")
+        durations = export_kernel_calls(raw_path, csv_path, repeat)
+        print(json.dumps({
+            "round": round_index + 1, "samples_csv": str(csv_path), "launches": len(durations),
+            "csv_mean_us": statistics.mean(durations), "profiler_mean_us": value,
+            "mean_us_per_50": [statistics.mean(durations[i:i + 50])
+                               for i in range(0, len(durations), 50)],
+        }), flush=True)
         return value
 
     op = DenseMHAFwdOp()
@@ -105,7 +195,11 @@ def main():
             for round_index in range(args.rounds):
                 order = targets if round_index % 2 == 0 else reversed(targets)
                 for name, fn, warmup, repeat in order:
-                    timings[name].append(bench_us(fn, warmup, repeat))
+                    if args.trace_dir is not None and name == "tileops":
+                        elapsed = trace_tileops(fn, warmup, repeat, round_index)
+                    else:
+                        elapsed = bench_us(fn, warmup, repeat)
+                    timings[name].append(elapsed)
 
             tileops_us = statistics.median(timings["tileops"])
             ascendc_us = statistics.median(timings["ascendc"])
