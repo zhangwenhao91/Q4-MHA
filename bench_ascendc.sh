@@ -11,8 +11,8 @@ if [[ "${MHA_ACCURACY:-0}" != 1 ]]; then
     git init -q "$scratch"
     git -C "$scratch" fetch --depth=1 https://gitcode.com/leonardzzZ/tilelang-op-tests.git "$ref"
     git -C "$scratch" checkout -q --detach FETCH_HEAD
-elif [[ "${MHA_IMPL:-q4}" != meniscate-clean ]]; then
-    echo 'MHA_ACCURACY=1 requires MHA_IMPL=meniscate-clean' >&2
+elif [[ "${MHA_IMPL:-q4}" != meniscate-clean && "${MHA_IMPL:-q4}" != pr2-updated ]]; then
+    echo 'MHA_ACCURACY=1 requires MHA_IMPL=meniscate-clean or pr2-updated' >&2
     exit 2
 fi
 
@@ -40,6 +40,10 @@ case "${MHA_IMPL:-q4}" in
     fork-kqt-fixed-slots) fork_revision=36e3fbca5aa115fd1448a78874447d6807dfc8b3 ;;
     meniscate-clean)
         fork_revision=e848d86d1d6ff5431d25c2c1d169963a957511d6
+        fork_core=core_mha
+        ;;
+    pr2-updated)
+        fork_revision=0408adcaf610b637b6275b780f5fd694af1a2b0f
         fork_core=core_mha
         ;;
     meniscate|meniscate-no-q-resident|meniscate-three-stages-buffers|meniscate-no-static-direct|meniscate-no-fixed-slots|meniscate-no-unit-flags)
@@ -87,7 +91,7 @@ def fork_launcher(folder="fork-mha", ablation=None):
 
     directory = Path(folder)
     module_name = (ablation or folder).replace("-", "_")
-    core_name = "core_mha" if os.getenv("MHA_IMPL") == "meniscate-clean" else "core"
+    core_name = "core_mha" if os.getenv("MHA_IMPL") in ("meniscate-clean", "pr2-updated") else "core"
     core_source = (directory / f"{core_name}.py").read_text(encoding="utf-8")
     example_source = (directory / "example_mha.py").read_text(encoding="utf-8")
     if ablation:
@@ -130,7 +134,7 @@ import test_mha
 
 def build_optimized_kernel(cfg, q_len, kv_len):
     mode = os.getenv("MHA_IMPL", "q4")
-    if mode in ("original", "fork-balance-only", "fork-balance-kqt", "meniscate", "meniscate-clean"):
+    if mode in ("original", "fork-balance-only", "fork-balance-kqt", "meniscate", "meniscate-clean", "pr2-updated"):
         lengths = (None, None) if cfg.get("dynamic") else (q_len, kv_len)
         return fork_launcher()(*lengths, num_blocks=cfg.get("num_blocks"))
 
