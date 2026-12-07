@@ -27,9 +27,12 @@ import argparse
 import json
 import math
 import statistics
+import subprocess
+import sys
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
+from pathlib import Path
 
 import torch
 import torch_npu  # Registers the NPU backend before TileLang is loaded.
@@ -520,6 +523,8 @@ CASES = (
     (4097, 4096), (4097, 256),
 )
 DIM = 128
+PR157_REV = "45c80eb49ac775adc40d93107dd36e97f885092d"
+PR2_REV = "e63d01087a0eb4c7f5e86a19635485d175bf17ed"
 
 
 def main():
@@ -527,11 +532,17 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--shape", type=int, nargs=2, action="append", metavar=("Q", "KV"))
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--mha-warmup", type=int, default=30)
+    parser.add_argument("--mha-repeat", type=int, default=500)
+    parser.add_argument("--timer", choices=("msprof_detail", "msprof"), default="msprof_detail")
+    parser.add_argument("--pr2-checkout", type=Path, help="Use the TileLang PR #2 checkout at e63d010")
     parser.add_argument("--baseline", default="cann_ops_transformer",
                         choices=("cann_ops_transformer", "cann_ops_transformer_custom"))
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
+    if args.mha_warmup < 0 or args.mha_repeat < 1:
+        parser.error("MHA warmup must be nonnegative and repeat must be positive")
     shapes = args.shape or CASES
     if any(tuple(shape) not in CASES for shape in shapes):
         parser.error(f"--shape must select a PR manifest case: {CASES}")
@@ -543,28 +554,56 @@ def main():
 
     from tilelang.profiler import do_bench
 
+    revision = PR157_REV
+    compile_kernel = _compile_mha
+    if args.pr2_checkout is not None:
+        checkout = args.pr2_checkout.resolve()
+        revision = subprocess.check_output(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True,
+        ).strip()
+        if revision != PR2_REV:
+            parser.error(f"--pr2-checkout must be at {PR2_REV}, found {revision}")
+        example = checkout / "examples" / "ascend" / "flash_attention"
+        changed = subprocess.check_output(
+            ["git", "-C", str(checkout), "status", "--porcelain", "--",
+             str(example / "core.py"), str(example / "example_mha.py")],
+            text=True,
+        )
+        if changed:
+            parser.error("--pr2-checkout has local changes in the MHA sources")
+        sys.path.insert(0, str(example))
+        try:
+            pr2_compile = import_module("example_mha").compile_mha
+        finally:
+            sys.path.pop(0)
+
+        def compile_kernel(q_len, kv_len, cores):
+            return pr2_compile(q_len, kv_len, num_blocks=cores)
+
     baseline = import_module(f"{args.baseline}.ops")
+    cores = torch.npu.get_device_properties(args.device).cube_core_num
     print(json.dumps({
         "device": torch.npu.get_device_name(args.device),
         "torch": torch.__version__, "torch_npu": torch_npu.__version__,
         "tilelang": getattr(tilelang, "__version__", None),
         "baseline": args.baseline, "baseline_module": baseline.__file__,
-        "pr_revision": "45c80eb49ac775adc40d93107dd36e97f885092d",
-        "timer": "msprof_detail", "rounds": args.rounds,
-        "pr157_kernel_warmup_repeat": [30, 500], "ascendc_warmup_repeat": [2, 5],
+        "pr_revision": revision, "cube_cores": cores,
+        "timer": args.timer, "rounds": args.rounds,
+        "mha_warmup_repeat": [args.mha_warmup, args.mha_repeat],
+        "ascendc_warmup_repeat": [2, 5],
     }), flush=True)
 
     def bench_us(fn, warmup, repeat):
         profile = do_bench(
-            fn, _n_warmup=warmup, _n_repeat=repeat, backend="msprof_detail",
+            fn, _n_warmup=warmup, _n_repeat=repeat, backend=args.timer,
             device=device, early_stop_baseline=None,
         )
-        value = float(profile.dur_ns) / 1000
+        value = float(profile.dur_ns) / 1000 if args.timer == "msprof_detail" else float(profile) * 1000
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"Invalid profiler duration: {value}")
         return value
 
-    cores = torch.npu.get_device_properties(args.device).cube_core_num
+    mha_name = "pr157_kernel" if revision == PR157_REV else "pr2_kernel"
     layout = {"layout_q": "BSND", "layout_kv": "BSND", "layout_out": "BSND"}
     with torch.no_grad():
         for q_len, kv_len in shapes:
@@ -582,9 +621,9 @@ def main():
             )
 
             lengths = (None, None) if q_len % 128 else (q_len, kv_len)
-            kernel = _compile_mha(*lengths, cores)
+            kernel = compile_kernel(*lengths, cores)
 
-            def pr157_kernel_fn():
+            def mha_fn():
                 return kernel(q, k, v)
 
             def ascendc_fn():
@@ -594,7 +633,7 @@ def main():
                     return_softmax_lse=False, **layout,
                 )
 
-            actual = pr157_kernel_fn()
+            actual = mha_fn()
             expected, _ = ascendc_fn()
             torch.npu.synchronize()
             assert actual.dtype == torch.float32
@@ -603,19 +642,20 @@ def main():
                 actual, expected[0, :, 0, :].float(), atol=5e-3, rtol=5e-3,
             )
 
-            timings = {"pr157_kernel": [], "ascendc": []}
-            targets = (("pr157_kernel", pr157_kernel_fn, 30, 500), ("ascendc", ascendc_fn, 2, 5))
+            timings = {mha_name: [], "ascendc": []}
+            targets = ((mha_name, mha_fn, args.mha_warmup, args.mha_repeat),
+                       ("ascendc", ascendc_fn, 2, 5))
             for round_index in range(args.rounds):
                 order = targets if round_index % 2 == 0 else reversed(targets)
                 for name, fn, warmup, repeat in order:
                     timings[name].append(bench_us(fn, warmup, repeat))
 
-            pr157_kernel_us = statistics.median(timings["pr157_kernel"])
+            mha_us = statistics.median(timings[mha_name])
             ascendc_us = statistics.median(timings["ascendc"])
             print(json.dumps({
                 "q_len": q_len, "kv_len": kv_len, "samples_us": timings,
-                "pr157_kernel_us": pr157_kernel_us, "ascendc_us": ascendc_us,
-                "speedup_ascendc_over_pr157_kernel": ascendc_us / pr157_kernel_us,
+                f"{mha_name}_us": mha_us, "ascendc_us": ascendc_us,
+                f"speedup_ascendc_over_{mha_name}": ascendc_us / mha_us,
             }), flush=True)
 
 
