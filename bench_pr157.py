@@ -18,6 +18,7 @@ DIM = 128
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--mha-repeat", type=int, default=500)
     parser.add_argument("--shape", type=int, nargs=2, action="append", metavar=("Q", "KV"))
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--baseline", default="cann_ops_transformer",
@@ -25,6 +26,8 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
+    if args.mha_repeat < 1:
+        parser.error("--mha-repeat must be positive")
     shapes = args.shape or CASES
     if any(tuple(shape) not in CASES for shape in shapes):
         parser.error(f"--shape must select a PR manifest case: {CASES}")
@@ -48,7 +51,7 @@ def main():
         "tilelang": getattr(tilelang, "__version__", None),
         "baseline": args.baseline, "baseline_module": baseline.__file__,
         "timer": "msprof_detail", "rounds": args.rounds,
-        "tileops_warmup_repeat": [30, 500], "ascendc_warmup_repeat": [2, 5],
+        "tileops_warmup_repeat": [30, args.mha_repeat], "ascendc_warmup_repeat": [2, 5],
     }), flush=True)
 
     def bench_us(fn, warmup, repeat):
@@ -98,7 +101,7 @@ def main():
             )
 
             timings = {"tileops": [], "ascendc": []}
-            targets = (("tileops", tileops_fn, 30, 500), ("ascendc", ascendc_fn, 2, 5))
+            targets = (("tileops", tileops_fn, 30, args.mha_repeat), ("ascendc", ascendc_fn, 2, 5))
             for round_index in range(args.rounds):
                 order = targets if round_index % 2 == 0 else reversed(targets)
                 for name, fn, warmup, repeat in order:
