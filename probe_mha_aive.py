@@ -85,7 +85,11 @@ def main():
     parser.add_argument("--prepare-only", action="store_true", help="Generate variants without running on NPU")
     parser.add_argument("--pc-probe", action="store_true",
                         help="Run only the offset A/B and save device binaries and a fault core dump")
+    parser.add_argument("--no-jump-tables", action="store_true",
+                        help="Pass -fno-jump-tables to Bisheng in the offset A/B")
     args = parser.parse_args()
+    if args.no_jump_tables and not args.pc_probe:
+        parser.error("--no-jump-tables requires --pc-probe")
 
     two_stage = read_source(args.repo, TWO_STAGE)
     three_stage = read_source(args.repo, THREE_STAGE)
@@ -102,6 +106,12 @@ def main():
         directory = output / label
         directory.mkdir()
         source = add_source_dump(source, capture_binary=args.pc_probe)
+        if args.no_jump_tables:
+            anchor = "    pass_configs = {tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True}\n"
+            source = replace_once(
+                source, anchor,
+                anchor + '    pass_configs[tilelang.PassConfigKey.TL_DEVICE_COMPILE_FLAGS] = ["-fno-jump-tables"]\n',
+            )
         test_file = directory / "test_mha.py"
         compile(source, str(test_file), "exec")
         test_file.write_text(source, encoding="utf-8")
@@ -131,6 +141,7 @@ def main():
         result = {
             "variant": label, "source_revision": revision, "status": status,
             "returncode": completed.returncode, "log": str(log_path),
+            "no_jump_tables": args.no_jump_tables,
             "generated_source": (directory / "generated.asc").exists(),
         }
         if args.pc_probe:
