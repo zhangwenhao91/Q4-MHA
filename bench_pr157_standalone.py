@@ -30,7 +30,7 @@ import statistics
 import subprocess
 import sys
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib import import_module
 from pathlib import Path
 
@@ -453,9 +453,11 @@ def _merge_partials(q_len, kv_len, cores):
 
 
 @lru_cache(maxsize=32)
-def _compile_mha(q_len, kv_len, num_blocks):
+def _compile_mha(q_len, kv_len, num_blocks, *, no_jump_tables=False):
     """Build a launcher with a direct path and a balanced split-KV path."""
     pass_configs = {tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True}
+    if no_jump_tables:
+        pass_configs[tilelang.PassConfigKey.TL_DEVICE_COMPILE_FLAGS] = ["-fno-jump-tables"]
     q_dim = T.dynamic("q_len") if q_len is None else q_len
     kv_dim = T.dynamic("kv_len") if kv_len is None else kv_len
 
@@ -534,6 +536,8 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--mha-warmup", type=int, default=30)
     parser.add_argument("--mha-repeat", type=int, default=500)
+    parser.add_argument("--no-jump-tables", action="store_true",
+                        help="Pass -fno-jump-tables to Bisheng for PR #157")
     parser.add_argument("--timer", choices=("msprof_detail", "msprof"), default="msprof_detail")
     parser.add_argument("--pr2-checkout", type=Path, help="Use the TileLang PR #2 checkout at e63d010")
     parser.add_argument("--baseline", default="cann_ops_transformer",
@@ -543,6 +547,8 @@ def main():
         parser.error("--rounds must be positive")
     if args.mha_warmup < 0 or args.mha_repeat < 1:
         parser.error("MHA warmup must be nonnegative and repeat must be positive")
+    if args.no_jump_tables and args.pr2_checkout is not None:
+        parser.error("--no-jump-tables is supported only for PR #157")
     shapes = args.shape or CASES
     if any(tuple(shape) not in CASES for shape in shapes):
         parser.error(f"--shape must select a PR manifest case: {CASES}")
@@ -555,7 +561,7 @@ def main():
     from tilelang.profiler import do_bench
 
     revision = PR157_REV
-    compile_kernel = _compile_mha
+    compile_kernel = partial(_compile_mha, no_jump_tables=args.no_jump_tables)
     if args.pr2_checkout is not None:
         checkout = args.pr2_checkout.resolve()
         revision = subprocess.check_output(
@@ -588,6 +594,7 @@ def main():
         "tilelang": getattr(tilelang, "__version__", None),
         "baseline": args.baseline, "baseline_module": baseline.__file__,
         "pr_revision": revision, "cube_cores": cores,
+        "no_jump_tables": args.no_jump_tables,
         "timer": args.timer, "rounds": args.rounds,
         "mha_warmup_repeat": [args.mha_warmup, args.mha_repeat],
         "ascendc_warmup_repeat": [2, 5],
