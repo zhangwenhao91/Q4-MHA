@@ -122,7 +122,8 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, TILELANG_DISABLE_CACHE="1", PYTHONUNBUFFERED="1")
     if args.legacy_device_link is not None:
-        env["Q4_MHA_DEVICE_LINKER"] = str(args.legacy_device_link.resolve())
+        # Preserve the ld.lld argv[0] name when CANN provides it as a symlink to lld.
+        env["Q4_MHA_DEVICE_LINKER"] = os.path.abspath(args.legacy_device_link)
     objdump = shutil.which("msobjdump") if args.pc_probe else None
     results = []
     for label, revision, source in variants(two_stage, three_stage):
