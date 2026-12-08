@@ -4,6 +4,8 @@ import argparse
 import itertools
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -28,9 +30,28 @@ def replace_once(source, old, new):
     return source.replace(old, new, 1)
 
 
-def add_source_dump(source):
+def add_source_dump(source, capture_binary=False):
     if "from pathlib import Path\n" not in source:
         source = replace_once(source, "import sys\n", "import sys\nfrom pathlib import Path\n")
+    if capture_binary:
+        forward = "        forward = tilelang.compile(program, out_idx=None if split else -1, pass_configs=pass_configs)\n"
+        source = replace_once(source, forward, """        from unittest.mock import patch
+        from tilelang.contrib import bisheng
+
+        compile_ascend = bisheng.compile_ascend
+        output = Path(__file__).parent
+
+        def capture_ascend(code, *args, **kwargs):
+            binary = compile_ascend(code, *args, **kwargs)
+            (output / "device-input.asc").write_text(code, encoding="utf-8")
+            (output / "kernel.aibin").write_bytes(binary)
+            return binary
+
+        with patch.object(bisheng, "compile_ascend", capture_ascend):
+            forward = tilelang.compile(program, out_idx=None if split else -1, pass_configs=pass_configs)
+        if not (output / "kernel.aibin").is_file():
+            pytest.fail("Bisheng did not return a device binary through the Ascend compile callback")
+""")
     anchor = "        merge = tilelang.compile(_merge_partials(q_dim, kv_dim, cores), pass_configs=pass_configs) if split else None\n"
     return replace_once(source, anchor, anchor + """
         Path(__file__).with_name("generated.asc").write_text(
@@ -62,6 +83,8 @@ def main():
     parser.add_argument("--repo", type=Path, required=True, help="Local tilelang-op-tests Git checkout")
     parser.add_argument("--out", type=Path, required=True, help="New output directory")
     parser.add_argument("--prepare-only", action="store_true", help="Generate variants without running on NPU")
+    parser.add_argument("--pc-probe", action="store_true",
+                        help="Run only the offset A/B and save device binaries and a fault core dump")
     args = parser.parse_args()
 
     two_stage = read_source(args.repo, TWO_STAGE)
@@ -69,11 +92,16 @@ def main():
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, TILELANG_DISABLE_CACHE="1", PYTHONUNBUFFERED="1")
+    objdump = shutil.which("msobjdump") if args.pc_probe else None
     results = []
     for label, revision, source in variants(two_stage, three_stage):
+        if args.pc_probe and label not in (
+            "2stage-offset1-buffers2-qversion0", "2stage-offset0-buffers2-qversion0",
+        ):
+            continue
         directory = output / label
         directory.mkdir()
-        source = add_source_dump(source)
+        source = add_source_dump(source, capture_binary=args.pc_probe)
         test_file = directory / "test_mha.py"
         compile(source, str(test_file), "exec")
         test_file.write_text(source, encoding="utf-8")
@@ -81,10 +109,15 @@ def main():
             continue
 
         log_path = directory / "pytest.log"
+        run_env = env
+        if args.pc_probe and "offset1" in label:
+            dump_dir = directory / "core-dump"
+            dump_dir.mkdir()
+            run_env = dict(env, ASCEND_DUMP_SCENE="aic_err_detail_dump", ASCEND_DUMP_PATH=str(dump_dir))
         with log_path.open("w", encoding="utf-8") as log:
             completed = subprocess.run(
                 [sys.executable, "-m", "pytest", "--noconftest", "-sv", CASE],
-                cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT,
+                cwd=directory, env=run_env, stdout=log, stderr=subprocess.STDOUT,
             )
         log = log_path.read_text(encoding="utf-8", errors="replace")
         if completed.returncode == 0 and "1 passed" in log:
@@ -100,6 +133,23 @@ def main():
             "returncode": completed.returncode, "log": str(log_path),
             "generated_source": (directory / "generated.asc").exists(),
         }
+        if args.pc_probe:
+            binary = directory / "kernel.aibin"
+            result["device_binary"] = binary.is_file()
+            result["aiv_pc_offsets"] = sorted({
+                hex(int(current, 16) - int(start, 16))
+                for start, current in re.findall(
+                    r"aivec error[^\n]*pc start: (0x[0-9a-fA-F]+), current: (0x[0-9a-fA-F]+)", log,
+                )
+            })
+            result["core_dumps"] = [str(p) for p in directory.rglob("*.core")]
+            if objdump and binary.is_file():
+                for flag, name in (("--sass", "kernel.sass"), ("--dump-elf", "kernel.elf.txt")):
+                    with (directory / name).open("w", encoding="utf-8") as stream:
+                        dump = subprocess.run(
+                            [objdump, flag, str(binary)], stdout=stream, stderr=subprocess.STDOUT,
+                        )
+                    result[name + "_returncode"] = dump.returncode
         results.append(result)
         print(json.dumps(result), flush=True)
         (output / "summary.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
