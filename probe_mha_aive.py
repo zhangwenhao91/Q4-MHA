@@ -30,7 +30,7 @@ def replace_once(source, old, new):
     return source.replace(old, new, 1)
 
 
-def add_source_dump(source, capture_binary=False):
+def add_source_dump(source, capture_binary=False, legacy_device_link=False):
     if "from pathlib import Path\n" not in source:
         source = replace_once(source, "import sys\n", "import sys\nfrom pathlib import Path\n")
     if capture_binary:
@@ -52,6 +52,27 @@ def add_source_dump(source, capture_binary=False):
         if not (output / "kernel.aibin").is_file():
             pytest.fail("Bisheng did not return a device binary through the Ascend compile callback")
 """)
+    if legacy_device_link:
+        source = replace_once(
+            source, '            (output / "kernel.aibin").write_bytes(binary)\n',
+            """            import subprocess
+
+            if binary[:6] != b"\\x7fELF\\x02\\x01" or binary[16:18] != b"\\x01\\x00":
+                raise RuntimeError("Expected Bisheng to return a little-endian ELF64 ET_REL")
+            relocatable = output / "kernel.rel.o"
+            executable = output / "kernel.aibin"
+            relocatable.write_bytes(binary)
+            subprocess.run(
+                [os.environ["Q4_MHA_DEVICE_LINKER"], "-m", "aicorelinux", "-Ttext", "0",
+                 "--no-mmap-output-file", str(relocatable), "-o", str(executable)],
+                check=True,
+            )
+            binary = bytearray(executable.read_bytes())
+            if binary[:6] != b"\\x7fELF\\x02\\x01" or binary[16:18] != b"\\x02\\x00":
+                raise RuntimeError("Expected device linker to return a little-endian ELF64 ET_EXEC")
+            print("[probe] linked Bisheng ET_REL to ET_EXEC before runtime load", flush=True)
+""",
+        )
     anchor = "        merge = tilelang.compile(_merge_partials(q_dim, kv_dim, cores), pass_configs=pass_configs) if split else None\n"
     return replace_once(source, anchor, anchor + """
         Path(__file__).with_name("generated.asc").write_text(
@@ -87,15 +108,21 @@ def main():
                         help="Run only the offset A/B and save device binaries and a fault core dump")
     parser.add_argument("--no-jump-tables", action="store_true",
                         help="Pass -fno-jump-tables to Bisheng in the offset A/B")
+    parser.add_argument("--legacy-device-link", type=Path, metavar="LD_LLD",
+                        help="Link Bisheng's ET_REL with the supplied CANN ld.lld before runtime load")
     args = parser.parse_args()
     if args.no_jump_tables and not args.pc_probe:
         parser.error("--no-jump-tables requires --pc-probe")
+    if args.legacy_device_link is not None and (not args.pc_probe or args.no_jump_tables):
+        parser.error("--legacy-device-link requires --pc-probe and jump tables enabled")
 
     two_stage = read_source(args.repo, TWO_STAGE)
     three_stage = read_source(args.repo, THREE_STAGE)
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, TILELANG_DISABLE_CACHE="1", PYTHONUNBUFFERED="1")
+    if args.legacy_device_link is not None:
+        env["Q4_MHA_DEVICE_LINKER"] = str(args.legacy_device_link.resolve())
     objdump = shutil.which("msobjdump") if args.pc_probe else None
     results = []
     for label, revision, source in variants(two_stage, three_stage):
@@ -105,7 +132,9 @@ def main():
             continue
         directory = output / label
         directory.mkdir()
-        source = add_source_dump(source, capture_binary=args.pc_probe)
+        source = add_source_dump(
+            source, capture_binary=args.pc_probe, legacy_device_link=args.legacy_device_link is not None,
+        )
         if args.no_jump_tables:
             anchor = "    pass_configs = {tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True}\n"
             source = replace_once(
@@ -142,6 +171,7 @@ def main():
             "variant": label, "source_revision": revision, "status": status,
             "returncode": completed.returncode, "log": str(log_path),
             "no_jump_tables": args.no_jump_tables,
+            "legacy_device_link": args.legacy_device_link is not None,
             "generated_source": (directory / "generated.asc").exists(),
         }
         if args.pc_probe:
