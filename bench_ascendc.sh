@@ -299,18 +299,27 @@ class RequireMeasurements:
 
 
 test_mha.build_mha_kernel = build_optimized_kernel
-if os.getenv("MHA_IMPL") == "fork-kqt-short-kv":
-    # Add only the shapes that can expose the short-KV dispatch policy.
+short_kv = os.getenv("MHA_IMPL") == "fork-kqt-short-kv"
+dynamic_long = os.getenv("MHA_DYNAMIC_LONG") == "1"
+if short_kv or dynamic_long:
     from bench_ablation import replace
 
     test_file = Path("mha/test_mha_baseline.py")
     marker = '@pytest.mark.parametrize("cfg", BASELINE_CASES'
-    extra = (
-        "BASELINE_CASES.extend([dict(q_len=4097, kv_len=128, dynamic=True), "
-        "dict(q_len=4097, kv_len=256, dynamic=True)])\n\n"
-    )
+    extra = ""
+    if short_kv:
+        extra += (
+            "BASELINE_CASES.extend([dict(q_len=4097, kv_len=128, dynamic=True), "
+            "dict(q_len=4097, kv_len=256, dynamic=True)])\n"
+        )
+    if dynamic_long:
+        extra += (
+            "for case in BASELINE_CASES:\n"
+            "    if case['q_len'] == case['kv_len'] and case['q_len'] in (32768, 65536):\n"
+            "        case['dynamic'] = True\n"
+        )
     source = test_file.read_text(encoding="utf-8")
-    test_file.write_text(replace(source, marker, extra + marker), encoding="utf-8")
+    test_file.write_text(replace(source, marker, extra + "\n" + marker), encoding="utf-8")
 
 plugins = [RequireMeasurements()]
 profile = os.getenv("PROFILE_STAGES") == "1"
