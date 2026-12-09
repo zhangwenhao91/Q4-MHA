@@ -37,7 +37,6 @@ def main():
     example_dir = checkout / "examples" / "ascend" / "flash_attention"
     if not (example_dir / "core_mha.py").is_file():
         parser.error("--tilelang-asc must point to a checkout containing PR #42")
-    sys.path.insert(0, str(checkout))
     sys.path.insert(0, str(example_dir))
     shapes = args.shape or CASES
     if any(tuple(shape) not in CASES for shape in shapes):
